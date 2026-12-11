@@ -54,14 +54,35 @@ class TaskKind(str, enum.Enum):
     SCHEDULE = "schedule"
 
 
+class SchedulePurpose(str, enum.Enum):
+    """一次定时触发到底要做什么。
+
+    与 `TaskKind` 分开：素材（文档/代码）由 `compute.kind` 决定，而「这一轮
+    是谁在上班」是调度层的语义。混进 `TaskKind` 会让沙箱链路凭空多出一个
+    它无法执行的分支。
+
+    `TASK` 是原有语义（跑一次文档或代码沙箱），存量行全按它解释，见
+    `schedules.purpose` 的 `server_default`。
+    """
+
+    TASK = "task"
+    AGENT_TURN = "agent_turn"
+
+
 class TaskStatus(str, enum.Enum):
     """任务状态机。
 
     QUEUED / RUNNING / AWAITING_APPROVAL / AWAITING_INPUT 是中间态；
-    SUCCEEDED / FAILED / CANCELLED / UNKNOWN 是终态。
+    SUCCEEDED / FAILED / CANCELLED / UNKNOWN / NEEDS_HUMAN 是终态。
 
     UNKNOWN 是刻意的：进程重启后在途任务不能猜成功也不能自动重发，
     和 `SandboxTimeout` 的 `retryable=false` 是同一条纪律。
+
+    NEEDS_HUMAN 也是刻意的，且**不是失败**：无人值守的一轮撞上写操作时，
+    平台上没有人在场去确认，审批单只会在 300 秒后静默过期。把它记成
+    FAILED 会让「半夜三点静默失败」看起来像是偶发故障；记成 SUCCEEDED
+    则把「什么都没做」伪装成办成了。所以它是一个独立终态，含义是
+    「我查清了，要做的事在等人点头」——`docs/DIGITAL_EMPLOYEE.md` §4.1。
     """
 
     QUEUED = "queued"
@@ -72,6 +93,7 @@ class TaskStatus(str, enum.Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     UNKNOWN = "unknown"
+    NEEDS_HUMAN = "needs_human"
 
 
 TERMINAL_TASK_STATUSES = frozenset(
@@ -80,6 +102,7 @@ TERMINAL_TASK_STATUSES = frozenset(
         TaskStatus.FAILED,
         TaskStatus.CANCELLED,
         TaskStatus.UNKNOWN,
+        TaskStatus.NEEDS_HUMAN,
     }
 )
 
@@ -335,6 +358,8 @@ class Schedule(TenantScoped, Base):
     __table_args__ = (
         Index("ix_schedules_due", "enabled", "next_fire_at"),
         Index("ix_schedules_tenant_user", "tenant_id", "user_id"),
+        # 控制台要按岗位反查它的班次；不建反向外键，见 `agent_name` 的注释。
+        Index("ix_schedules_agent_name", "agent_name"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -344,6 +369,20 @@ class Schedule(TenantScoped, Base):
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     kind: Mapped[TaskKind] = mapped_column(_enum(TaskKind), nullable=False)
+
+    # 这一轮是谁在上班。空 = 原来那个「跑文档/代码」的定时任务。
+    #
+    # 用 `agent_name` 而不是 UUID 外键：`agents.name` 在租户内已经唯一，而
+    # 调度器触发时手里只有 schedule 行，不额外查一次库就能拿到岗位标识。
+    # 反过来，Agent 改名会让存量班次指向一个不存在的名字——这一点由
+    # `agent_turn_service` 在触发时校验并落 FAILED，而不是静默跑一个别的岗位。
+    agent_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # `task` = 原有语义，`agent_turn` = 唤醒一个岗位跑一轮。存量行一律 `task`。
+    purpose: Mapped[SchedulePurpose] = mapped_column(
+        _enum(SchedulePurpose), nullable=False, default=SchedulePurpose.TASK,
+        server_default="task",
+    )
 
     # 标准 5 段 cron（分 时 日 月 周），按 timezone_offset_hours 解释。
     cron: Mapped[str] = mapped_column(String(128), nullable=False)

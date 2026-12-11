@@ -56,7 +56,7 @@ from app.integrations.sandbox_client import (
 )
 from app.models.artifact import Artifact
 from app.models.audit import AuditEventType
-from app.models.task import Task, TaskKind, TaskStatus, Workspace
+from app.models.task import SchedulePurpose, Task, TaskKind, TaskStatus, Workspace
 from app.services import snapshot_service
 from app.services.audit_service import write_audit_event
 from app.services.delivery_service import deliver_task_output
@@ -427,6 +427,100 @@ async def _store_artifact(
     return artifact
 
 
+async def _run_agent_turn(*, task_id: uuid.UUID) -> str:
+    """执行一轮岗位对话，并把结果折成任务终态。
+
+    五类结局，一个都不能混：
+
+    - 跑完 → `SUCCEEDED`
+    - 卡在等人确认 / 等人补充信息 → **`NEEDS_HUMAN`**，不是 FAILED
+    - 岗位不可用（停用 / 没配班次 / 开关关闭）→ `FAILED`，码是 `AGENT_UNAVAILABLE`
+    - 这一轮报错或被执行方拒绝 → `FAILED`
+    - 真异常 → `FAILED`
+
+    `error` 必须落 FAILED：第一版把所有非 `needs_human` 都记成 SUCCEEDED，
+    结果一次「工具全被拒、答复是『当前资源不可访问』」的跑批被记成成功——
+    任务列表全绿，而那个岗位连续 7 天什么都没查出来。这正是规划要防的
+    「静默失败」，只是它藏在了状态映射里而不是审批里。
+
+    投递（L3 外推）在这里**不做**：P0 的交付是 L1 落库（结论已经写进岗位
+    固定 thread）。要往外推，走 P1 的「发消息」写工具，白拿审批与审计。
+    """
+    # 局部导入：`agent_turn_service` 反向依赖 `chat_service`，模块顶层导入会成环
+    # （与 `app/agents/__init__.py` 的懒加载是同一个原因）。
+    from app.services.agent_turn_service import (
+        AgentTurnError,
+        AgentTurnUnavailable,
+        run_agent_turn,
+    )
+
+    try:
+        outcome = await run_agent_turn(task_id=task_id)
+    except AgentTurnUnavailable as exc:
+        await _finish(
+            task_id=task_id,
+            target=TaskStatus.FAILED,
+            note=f"岗位班次未执行：{exc}",
+            error_code="AGENT_UNAVAILABLE",
+        )
+        return TaskStatus.FAILED.value
+    except AgentTurnError as exc:
+        await _finish(
+            task_id=task_id,
+            target=TaskStatus.FAILED,
+            note=f"岗位班次无法执行：{exc}",
+            error_code="AGENT_TURN_INVALID",
+        )
+        return TaskStatus.FAILED.value
+    except Exception:
+        logger.exception(
+            "岗位班次执行异常。",
+            extra={"event": "agent_turn_error", "task_id": str(task_id)},
+        )
+        await _finish(
+            task_id=task_id,
+            target=TaskStatus.FAILED,
+            note="岗位班次执行异常。",
+            error_code="AGENT_TURN_ERROR",
+        )
+        return TaskStatus.FAILED.value
+
+    turn = str(outcome.get("status") or "")
+    answer = str(outcome.get("answer") or "")
+
+    # `needs_input` 也算待人：无人值守时「模型反问一句」没有人能答，
+    # 那一轮实际停在原地。把它算完成会让办成率虚高。
+    if turn in ("needs_human", "needs_input", "awaiting_approval"):
+        await _finish(
+            task_id=task_id,
+            target=TaskStatus.NEEDS_HUMAN,
+            note=f"岗位班次停在需要人处理的地方（{turn}），未执行写操作。",
+            output=outcome,
+        )
+        return TaskStatus.NEEDS_HUMAN.value
+
+    if turn in ("error", "rejected"):
+        # 答复正文进 note：这一轮错在哪是排查的唯一线索，
+        # 只留「失败」两个字等于把现场扔掉。
+        await _finish(
+            task_id=task_id,
+            target=TaskStatus.FAILED,
+            note=f"岗位班次未完成（{turn}）：{answer[:200]}",
+            error_code="AGENT_TURN_FAILED",
+            output=outcome,
+        )
+        return TaskStatus.FAILED.value
+
+    await _finish(
+        task_id=task_id,
+        target=TaskStatus.SUCCEEDED,
+        note="岗位班次已完成，结论已写入岗位会话。",
+        error_code=None,
+        output=outcome,
+    )
+    return TaskStatus.SUCCEEDED.value
+
+
 async def _finish(
     *,
     task_id: uuid.UUID,
@@ -445,6 +539,7 @@ async def _finish(
                 TaskStatus.FAILED,
                 TaskStatus.CANCELLED,
                 TaskStatus.UNKNOWN,
+                TaskStatus.NEEDS_HUMAN,
             ):
                 return
             await transition(session, task, target, actor_id="runner", note=note)
@@ -539,7 +634,18 @@ async def run_task(
 
             raw_input = dict(task.input_json or {})
             is_schedule = task.kind == TaskKind.SCHEDULE
-            if is_schedule:
+            # 岗位班次：不进沙箱。`purpose` 由 `schedule_service._fire_one` 在
+            # 入队时写进 input_json；付本行没有这个键，就是原有的定时任务。
+            #
+            # 判断放在 `is_schedule` 之前：agent_turn 的模板里**没有** compute，
+            # 走下面那条「缺少合法的 compute 规格」会把一个正常配置判成非法输入。
+            is_agent_turn = is_schedule and (
+                raw_input.get("purpose") == SchedulePurpose.AGENT_TURN.value
+            )
+            if is_agent_turn:
+                kind = TaskKind.SCHEDULE
+                input_json = raw_input
+            elif is_schedule:
                 # 定时任务的模板是 {compute: {...}, delivery: {...}}。
                 # 只展开 compute 给现有的沙箱链路；delivery 留在原模板里，
                 # 投递服务自己读——它是平台侧动作，不进沙箱 stdin。
@@ -566,6 +672,11 @@ async def run_task(
             workspace = await session.get(Workspace, task.workspace_id)
             if workspace is not None:
                 root_path = workspace.root_path
+
+    # 1.5) 岗位班次在这里分出去：它跑的是模型推理，不是确定性脚本，
+    #      没有 stdin/快照/回读这一套。收尾仍走 `_finish`，状态口径统一。
+    if is_agent_turn:
+        return await _run_agent_turn(task_id=task_id)
 
     # 2) 构造执行计划：输入校验在这里完成，非法输入是「拒绝」，不是 Unknown。
     try:

@@ -40,6 +40,8 @@ from app.schemas.memory import (
     MemoryListResponse,
     MemoryReviewItem,
     MemoryReviewListResponse,
+    MemoryRevisionItem,
+    MemoryRevisionListResponse,
     MemoryUpdateRequest,
 )
 from app.services import memory_dream, memory_service
@@ -72,6 +74,7 @@ def _item(row: Memory) -> MemoryItem:
         created_at=row.created_at,
         updated_at=row.updated_at,
         expires_at=row.expires_at,
+        evidence=list(row.evidence_json or []),
     )
 
 
@@ -368,9 +371,63 @@ async def update_memory(
                     memory_type=payload.memory_type,
                     # 人手动改过的内容按「已确认」算，不再让它在页面上挂着「待确认」。
                     is_user_confirmed=True,
+                    actor=identity.user_id,
+                    reason="user_edit",
                 )
             item = _item(row)
     return item
+
+
+@router.get("/{memory_id}/revisions", response_model=MemoryRevisionListResponse)
+async def list_memory_revisions(
+    memory_id: uuid.UUID,
+    identity: Identity = Depends(get_current_identity),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> MemoryRevisionListResponse:
+    """一条记忆的变更历史，新的在前。
+
+    权限与读写这条记忆完全一致：看不到记忆的人，也不该看到它改过几次
+    ——历史同样能泄露「这个人有某种偏好」。
+    """
+    with tenant_scope(identity.tenant_id):
+        async with async_session_factory() as session:
+            row = await memory_service.get_memory(session, memory_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="记忆不存在。")
+            _ensure_can_touch(row, identity)
+
+            rows = await memory_service.list_revisions(
+                session,
+                memory_id=memory_id,
+                limit=limit,
+            )
+
+    return MemoryRevisionListResponse(
+        items=[
+            MemoryRevisionItem(
+                id=item.id,
+                memory_id=item.memory_id,
+                kind=item.kind.value
+                if hasattr(item.kind, "value")
+                else str(item.kind),
+                before_title=item.before_title,
+                before_content=item.before_content,
+                before_type=item.before_type,
+                before_confidence=item.before_confidence,
+                before_status=item.before_status,
+                after_title=item.after_title,
+                after_content=item.after_content,
+                after_type=item.after_type,
+                after_confidence=item.after_confidence,
+                after_status=item.after_status,
+                successor_id=item.successor_id,
+                actor=item.actor,
+                reason=item.reason,
+                created_at=item.created_at,
+            )
+            for item in rows
+        ]
+    )
 
 
 @router.delete("/{memory_id}")

@@ -47,6 +47,9 @@ _ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
         {
             TaskStatus.AWAITING_APPROVAL,
             TaskStatus.AWAITING_INPUT,
+            # 无人值守的一轮撞上写操作：不生成审批单（没人会去点），
+            # 直接以「等你点头」收尾。见 `docs/DIGITAL_EMPLOYEE.md` §4.1。
+            TaskStatus.NEEDS_HUMAN,
             TaskStatus.SUCCEEDED,
             TaskStatus.FAILED,
             TaskStatus.CANCELLED,
@@ -60,10 +63,15 @@ _ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
         {TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED, TaskStatus.UNKNOWN}
     ),
     # 终态：无出边。
+    #
+    # NEEDS_HUMAN 也在终态：人看到那条「等你批」之后，是在**正常对话**里重新
+    # 发起那次写操作，而不是把这一轮任务捞回来续跑。续跑意味着「平台自己
+    # 决定重试一次写」，那正是无人值守最不该拥有的权力。
     TaskStatus.SUCCEEDED: frozenset(),
     TaskStatus.FAILED: frozenset(),
     TaskStatus.CANCELLED: frozenset(),
     TaskStatus.UNKNOWN: frozenset(),
+    TaskStatus.NEEDS_HUMAN: frozenset(),
 }
 
 
@@ -166,10 +174,17 @@ async def transition(
     task.status = goal
     task.updated_at = datetime.now(UTC)
 
-    if goal in (TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.UNKNOWN):
+    if goal in (
+        TaskStatus.SUCCEEDED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+        TaskStatus.UNKNOWN,
+        TaskStatus.NEEDS_HUMAN,
+    ):
         event = {
             TaskStatus.CANCELLED: AuditEventType.TASK_CANCELLED,
             TaskStatus.UNKNOWN: AuditEventType.TASK_UNKNOWN,
+            TaskStatus.NEEDS_HUMAN: AuditEventType.TASK_NEEDS_HUMAN,
         }.get(goal)
         if event is not None:
             await write_audit_event(

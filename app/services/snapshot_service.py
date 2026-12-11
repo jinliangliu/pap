@@ -207,7 +207,9 @@ def list_snapshots(workspace_root: str | Path) -> list[SnapshotInfo]:
             # 无法识别的目录不纳入轮转，也不自动删——宁可留着让人看一眼。
             logger.warning(
                 "跳过无法识别的快照目录。",
-                extra={"event": "snapshot_unrecognized", "name": entry.name},
+                # `name` 是 LogRecord 保留属性，用它会抛 KeyError 把整轮快照
+                # 列表打断（同 `schedule_service` 的 `created`）。
+                extra={"event": "snapshot_unrecognized", "dir_name": entry.name},
             )
             continue
         result.append(SnapshotInfo(snapshot_id=entry.name, path=entry, created_at=created))

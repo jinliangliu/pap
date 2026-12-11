@@ -164,6 +164,100 @@ async def answer_from_knowledge(
     )
 
 
+async def read_document_for_tool(
+    *,
+    document_id: str,
+    scopes: Iterable[str],
+    tenant_id: str,
+    roles: Iterable[str] = (),
+    user_id: str = "",
+    max_chars: int = 12000,
+) -> dict[str, Any] | None:
+    """按 id 读一篇文档的正文，供 MCP 只读工具使用。
+
+    权限判定与检索**同一套**（`allowed_scopes_for` + 可见性），否则会出现
+    「检索看不到、直接给 id 却能读到」的旁路——那是最难发现的一类越权。
+
+    正文优先用父块：一篇操作手册按子块 512 字拼接会在每 512 字处断开，
+    读起来像被人裁过。父块没有时才回落到子块。
+    """
+    import uuid as uuid_module
+
+    from sqlalchemy import select
+
+    from app.models.document import Document, DocumentChunk, DocumentStatus
+    from app.tenancy.context import tenant_scope
+
+    try:
+        target = uuid_module.UUID(document_id)
+    except ValueError:
+        return None
+
+    allowed = allowed_scopes_for(scopes)
+    if not allowed:
+        return None
+
+    with tenant_scope(tenant_id):
+        async with async_session_factory() as session:
+            row = await session.get(Document, target)
+            if row is None or row.tenant_id != tenant_id:
+                return None
+            if row.status != DocumentStatus.READY:
+                return None
+
+            chunks = (
+                await session.scalars(
+                    select(DocumentChunk)
+                    .where(
+                        DocumentChunk.document_id == target,
+                        DocumentChunk.is_active.is_(True),
+                    )
+                    .order_by(DocumentChunk.chunk_index)
+                )
+            ).all()
+
+    if not chunks:
+        return None
+
+    meta = chunks[0].metadata_json or {}
+    if meta.get("access_scope", "internal") not in allowed:
+        return None
+
+    # 可见性判定必须与检索同一套。只查 access_scope 会留下一条旁路：
+    # 检索里看不到的私有文档，拿到 id 直接读却能读到。
+    from app.knowledge.retriever import _is_visible_for
+
+    if not _is_visible_for(meta, roles={r for r in roles if r}, user_id=user_id):
+        return None
+
+    # 按父块去重拼接；没有父块时逐子块拼。
+    parts: list[str] = []
+    seen_parents: set[int] = set()
+    for chunk in chunks:
+        if chunk.parent_content and isinstance(chunk.parent_index, int):
+            if chunk.parent_index in seen_parents:
+                continue
+            seen_parents.add(chunk.parent_index)
+            parts.append(chunk.parent_content)
+        else:
+            parts.append(chunk.content)
+
+    text = "\n\n".join(part for part in parts if part).strip()
+    truncated = len(text) > max_chars
+    if truncated:
+        text = text[:max_chars]
+
+    return {
+        "document_id": str(target),
+        "title": row.title,
+        "source_path": row.source_uri,
+        "updated_at": (row.metadata_json or {}).get("updated_at", ""),
+        "text": text,
+        "truncated": truncated,
+        "chunk_count": len(chunks),
+    }
+
+
 async def search_as_tool(
     *,
     query: str,

@@ -172,6 +172,12 @@ async def load_records(
                 "owner_user_id": meta.get("owner_user_id"),
                 "document_type": meta.get("document_type", "knowledge_document"),
                 "tags": meta.get("tags", []),
+                # 父子分块：命中子块后回父块，见 retriever。
+                "parent_index": chunk.parent_index,
+                "parent_text": chunk.parent_content,
+                # 文档画像：检索层用它做路由与答复开场，可能为空。
+                "profile": (document.metadata_json or {}).get("profile") or {},
+                "collection": document.collection,
             }
         )
 

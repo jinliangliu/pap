@@ -27,7 +27,13 @@ from typing import Any
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.memory import Memory, MemoryStatus, MemoryType
+from app.models.memory import (
+    Memory,
+    MemoryRevision,
+    MemoryRevisionKind,
+    MemoryStatus,
+    MemoryType,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +159,128 @@ async def find_duplicate(
     return None
 
 
+# 一条记忆最多留几条证据。同一件事换几种说法都算证据，但攒多了
+# 就变成聊天记录，而记忆页只需要「最近是怎么说的」。
+MAX_EVIDENCE = 3
+_MAX_EVIDENCE_USER = 400
+_MAX_EVIDENCE_ASSISTANT = 200
+
+
+def merge_evidence(
+    current: list | None, incoming: list | None
+) -> list[dict[str, Any]]:
+    """合并证据：去重、截断、只留最近几条。
+
+    去重按 (thread_id, user)：同一条消息重复抽取时不该多出一条证据。
+    没有 thread_id 的（理论不会有）按用户原话去重。
+    """
+    merged: list[dict[str, Any]] = []
+
+    for item in list(current or []) + list(incoming or []):
+        if not isinstance(item, dict):
+            continue
+
+        user = str(item.get("user") or "").strip()[:_MAX_EVIDENCE_USER]
+        assistant = str(item.get("assistant") or "").strip()[:_MAX_EVIDENCE_ASSISTANT]
+        thread_id = str(item.get("thread_id") or "").strip()[:256]
+
+        if not user and not assistant:
+            continue
+
+        entry = {
+            "kind": str(item.get("kind") or "turn")[:32],
+            "thread_id": thread_id,
+            "user": user,
+            "assistant": assistant,
+            "at": str(item.get("at") or "").strip()[:64],
+        }
+
+        key = (entry["thread_id"], entry["user"])
+        if any(
+            (existing.get("thread_id"), existing.get("user")) == key
+            for existing in merged
+        ):
+            continue
+
+        merged.append(entry)
+
+    return merged[-MAX_EVIDENCE:]
+
+
+def snapshot(row: Memory) -> dict[str, Any]:
+    """取一份可变快照。日志存的是当时的值，不能引用行对象。"""
+    return {
+        "title": row.title,
+        "content": row.content,
+        "type": row.memory_type.value
+        if isinstance(row.memory_type, MemoryType)
+        else str(row.memory_type),
+        "confidence": float(row.confidence),
+        "status": row.status.value
+        if isinstance(row.status, MemoryStatus)
+        else str(row.status),
+    }
+
+
+def record_revision(
+    session: AsyncSession,
+    *,
+    memory: Memory,
+    kind: MemoryRevisionKind,
+    before: dict[str, Any],
+    after: dict[str, Any] | None,
+    actor: str = "user",
+    reason: str = "",
+    successor_id: uuid.UUID | None = None,
+) -> MemoryRevision:
+    """追加一条变更日志。调用方负责 flush。
+
+    不在这里判断「值有没有变」：判断属于写入方的语义（改名算不算改、
+    只调置信度算不算改），日志只负责记下它决定记的东西。
+    """
+    row = MemoryRevision(
+        tenant_id=memory.tenant_id,
+        memory_id=memory.id,
+        kind=kind,
+        before_title=str(before.get("title") or "")[:256],
+        before_content=str(before.get("content") or ""),
+        before_type=str(before.get("type") or "")[:32],
+        before_confidence=float(before.get("confidence") or 0.0),
+        before_status=str(before.get("status") or "")[:32],
+        after_title=None if after is None else str(after.get("title") or "")[:256],
+        after_content=None if after is None else str(after.get("content") or ""),
+        after_type=None if after is None else str(after.get("type") or "")[:32],
+        after_confidence=(
+            None if after is None else float(after.get("confidence") or 0.0)
+        ),
+        after_status=None if after is None else str(after.get("status") or "")[:32],
+        successor_id=successor_id,
+        actor=(actor or "user")[:64],
+        reason=(reason or "")[:256],
+    )
+    session.add(row)
+    return row
+
+
+async def list_revisions(
+    session: AsyncSession,
+    *,
+    memory_id: uuid.UUID,
+    limit: int = 50,
+) -> list[MemoryRevision]:
+    """按记忆取变更历史，新的在前。"""
+    # 租户隔离靠 `tenant_scope` 的行级策略，不在这里再拼一次
+    # `tenant_id == tenant_id` 这种恒真条件——那只会让人误以为已经隔离了。
+    statement = (
+        select(MemoryRevision)
+        .where(MemoryRevision.memory_id == memory_id)
+        .order_by(MemoryRevision.created_at.desc())
+        .limit(limit)
+    )
+
+    return list((await session.scalars(statement)).all())
+
+
 async def create_memory(
     session: AsyncSession,
     *,
@@ -166,6 +294,7 @@ async def create_memory(
     source_thread_id: str | None = None,
     metadata: dict[str, Any] | None = None,
     expires_at: datetime | None = None,
+    evidence: list[dict[str, Any]] | None = None,
 ) -> tuple[Memory, bool]:
     """新建或更新同标题记忆。返回 (记录, 是否新建)。
 
@@ -176,6 +305,7 @@ async def create_memory(
         session, user_id=user_id, memory_type=memory_type, title=title
     )
     if existing is not None:
+        before = snapshot(existing)
         existing.content = content
         existing.confidence = max(existing.confidence, confidence)
         existing.updated_at = _now()
@@ -186,7 +316,25 @@ async def create_memory(
             existing.metadata_json = {**(existing.metadata_json or {}), **metadata}
         if expires_at is not None:
             existing.expires_at = expires_at
+        if evidence:
+            existing.evidence_json = merge_evidence(existing.evidence_json, evidence)
         await session.flush()
+
+        # 只有真的改了内容才留痕。同一句话被反复抽到（刷新置信度）不该
+        # 在历史里堆出一条时间线——那不是改口，是重复确认。
+        after = snapshot(existing)
+        if before["content"] != after["content"] or before["title"] != after["title"]:
+            record_revision(
+                session,
+                memory=existing,
+                kind=MemoryRevisionKind.EDITED,
+                before=before,
+                after=after,
+                actor="auto_extract" if source == "auto_extract" else source,
+                reason="refresh",
+            )
+            await session.flush()
+
         return existing, False
 
     row = Memory(
@@ -201,6 +349,7 @@ async def create_memory(
         is_user_confirmed=is_user_confirmed,
         metadata_json=metadata or {},
         expires_at=expires_at,
+        evidence_json=merge_evidence([], evidence or []),
     )
     session.add(row)
     await session.flush()
@@ -228,6 +377,7 @@ async def upsert_extracted(
     user_id: str,
     items: Sequence[AutoMemory],
     source_thread_id: str | None = None,
+    evidence: list[dict[str, Any]] | None = None,
 ) -> tuple[int, int, int]:
     """写入抽取结果，返回 (新增, 刷新, 跳过)。
 
@@ -270,6 +420,7 @@ async def upsert_extracted(
             source_thread_id=source_thread_id,
             metadata={"extracted": True},
             expires_at=expires_at,
+            evidence=evidence,
         )
         if is_new:
             created += 1
@@ -287,8 +438,16 @@ async def update_memory(
     content: str | None = None,
     memory_type: MemoryType | None = None,
     is_user_confirmed: bool | None = None,
+    actor: str = "user",
+    reason: str = "",
 ) -> Memory:
-    """编辑。用户手动改过就等于确认过，顺手把标记置上。"""
+    """编辑。用户手动改过就等于确认过，顺手把标记置上。
+
+    内容真变了才写历史：只点「确认」不该在时间线上留一条无差别的记录，
+    否则真正改过什么会被埋在一堆空变更里。
+    """
+    before = snapshot(row)
+
     if title is not None:
         row.title = title.strip()[:256]
     if content is not None:
@@ -299,6 +458,20 @@ async def update_memory(
         row.is_user_confirmed = is_user_confirmed
     row.updated_at = _now()
     await session.flush()
+
+    after = snapshot(row)
+    if before["title"] != after["title"] or before["content"] != after["content"]:
+        record_revision(
+            session,
+            memory=row,
+            kind=MemoryRevisionKind.EDITED,
+            before=before,
+            after=after,
+            actor=actor,
+            reason=reason,
+        )
+        await session.flush()
+
     return row
 
 
@@ -317,11 +490,41 @@ async def delete_memory(session: AsyncSession, row: Memory) -> None:
 
 
 async def supersede(
-    session: AsyncSession, old: Memory, new: Memory
+    session: AsyncSession,
+    old: Memory,
+    new: Memory | None,
+    *,
+    actor: str = "dream",
+    reason: str = "",
 ) -> None:
+    """把旧记忆置为失效。
+
+    `new` 为空 = 退役（没有后继）。两种情况都写日志：
+    `superseded_by_id` 只记得住终点，中间每一步只有这张表知道。
+
+    快照必须在改状态**之前**取——`before_status` 要的是失效前的 `active`，
+    改完再取就永远记成 `superseded`，历史里看不出「它原来是在用的」。
+    """
+    before = snapshot(old)
     old.status = MemoryStatus.SUPERSEDED
-    old.superseded_by_id = new.id
+    old.superseded_by_id = new.id if new is not None else old.superseded_by_id
     old.updated_at = _now()
+    await session.flush()
+
+    record_revision(
+        session,
+        memory=old,
+        kind=(
+            MemoryRevisionKind.SUPERSEDED
+            if new is not None
+            else MemoryRevisionKind.RETIRED
+        ),
+        before=before,
+        after=None if new is None else snapshot(new),
+        actor=actor,
+        reason=reason,
+        successor_id=None if new is None else new.id,
+    )
     await session.flush()
 
 

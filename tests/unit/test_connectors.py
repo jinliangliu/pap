@@ -165,6 +165,15 @@ def test_mcp_connector_requires_endpoint():
     assert connector_service.validate_base_url(ConnectorKind.HTTP, "") == ""
 
 
+def test_mcp_connector_accepts_stdio_command():
+    """本地进程内 MCP 用 stdio: 前缀，不强制要求 HTTP 端点。"""
+    target = 'stdio:npx -y @mcp/server-filesystem "/tmp/with space"'
+    assert connector_service.validate_base_url(ConnectorKind.MCP, target) == target
+
+    with pytest.raises(connector_service.ConnectorConfigError):
+        connector_service.validate_base_url(ConnectorKind.MCP, "stdio:   ")
+
+
 # ---------------- 凭据隔离 ----------------
 
 

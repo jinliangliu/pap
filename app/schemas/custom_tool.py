@@ -73,6 +73,9 @@ class CustomToolCreate(APIModel):
     params: list[ToolParamIn] = Field(default_factory=list, max_length=32)
     headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    # 所属连接器 id。不传 = 独立工具（v1 行为）。
+    # 传了就从连接器取 base_url 前缀与租户凭据，而不是工具表里的静态配置。
+    connector_id: int | None = Field(default=None, ge=1)
 
     @field_validator("headers")
     @classmethod
@@ -90,6 +93,8 @@ class CustomToolUpdate(APIModel):
     params: list[ToolParamIn] | None = Field(default=None, max_length=32)
     headers: dict[str, str] | None = None
     enabled: bool | None = None
+    # 显式传 null = 解除连接器绑定；不传 = 保持原样。
+    connector_id: int | None = Field(default=None, ge=1)
 
     @field_validator("headers")
     @classmethod

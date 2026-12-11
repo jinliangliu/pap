@@ -236,6 +236,9 @@ async def create_action_plan(
     available_tools: list[dict[str, Any]],
     pending_tool_name: str | None = None,
     pending_slots: dict[str, Any] | None = None,
+    pending_clarify: dict[str, Any] | None = None,
+    clarify_answer: dict[str, Any] | None = None,
+    clarify_rounds: int = 0,
     known_user_facts: str = "",
     conversation_summary: str = "",
     recent_turns: list[dict[str, str]] | None = None,
@@ -274,6 +277,19 @@ async def create_action_plan(
     payload["available_tools"] = available_tools
     payload["pending_tool_name"] = pending_tool_name
     payload["pending_slots"] = pending_slots or {}
+
+    # 追问锚点。只在「上一轮真的问过」时放，避免每轮都挂一个空壳字段
+    # 让模型以为系统在催它提问。
+    #
+    # 这两个字段解决的是注释里反复出现的那种事故：用户答的是选项的 value
+    # （`design_doc`），历史里只剩这一个孤零零的词，模型接不上「这是对哪个
+    # 问题的回答」，于是把同一个问题再问一遍。给它结构化的锚点与命中结果，
+    # 它才知道该往下走了。
+    if pending_clarify:
+        payload["pending_clarify"] = pending_clarify
+        payload["clarify_rounds"] = int(clarify_rounds or 0)
+        if clarify_answer:
+            payload["clarify_answer"] = clarify_answer
     # 记忆为空时**不放这个键**：多一个空字段模型会以为「系统给了但我没看到」，
     # 反过来去猜用户是谁。没有就是没有。
     if known_user_facts:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_identity
@@ -21,6 +22,8 @@ from app.schemas.agent import (
     AgentCreateRequest,
     AgentItem,
     AgentListResponse,
+    AgentShiftRequest,
+    AgentShiftResponse,
     AgentStatusRequest,
     AgentUpdateRequest,
 )
@@ -70,6 +73,7 @@ def _item(row: Agent) -> AgentItem:
         created_by=row.created_by,
         updated_by=row.updated_by,
         usable=row.status == AgentStatus.ACTIVE,
+        shift=row.shift_json,
     )
 
 
@@ -364,6 +368,129 @@ async def set_agent_status(
             await session.refresh(row)
             await session.commit()
             return _item(row)
+
+
+@router.get("/{ref}/shift", response_model=AgentShiftResponse)
+async def get_agent_shift(
+    ref: str,
+    identity: Identity = Depends(get_current_identity),
+) -> AgentShiftResponse:
+    """读一个岗位的班次。
+
+    班次的两份事实要一起给：`agents.shift_json` 是人编辑的那一份，
+    `schedules` 行是执行用的那一份。只给前者，界面会显示「已配置」而实际
+    不触发（例如 schedule 被停用了）；只给后者，人改过的开场白看不到。
+    """
+    with tenant_scope(identity.tenant_id):
+        async with async_session_factory() as session:
+            row = await _load(session, ref)
+            return await _shift_response(session, agent=row)
+
+
+@router.put("/{ref}/shift", response_model=AgentShiftResponse)
+async def set_agent_shift(
+    ref: str,
+    payload: AgentShiftRequest,
+    identity: Identity = Depends(get_current_identity),
+) -> AgentShiftResponse:
+    """设置/取消一个岗位的班次，并把它落成调度行。
+
+    两步在同一个事务里：`shift_json` 写成功但调度行没落，等于「界面说配好了、
+    实际永远不触发」——这种不一致只能在事后翻库才发现，所以不允许出现。
+    """
+    _require_manage(identity)
+
+    from app.services import agent_turn_service
+
+    cron = (payload.cron or "").strip()
+    opening = (payload.opening or "").strip()
+
+    if cron and not opening:
+        raise HTTPException(
+            status_code=400,
+            detail="配了班次就必须给上班指令：空开场白会让模型自己发挥，每天结论口径不同。",
+        )
+
+    with tenant_scope(identity.tenant_id):
+        async with async_session_factory() as session:
+            row = await _load(session, ref)
+
+            if row.is_builtin:
+                raise HTTPException(
+                    status_code=400,
+                    detail="内置智能体不能配班次。",
+                )
+
+            before = row.shift_json
+            row.shift_json = (
+                {
+                    "cron": cron,
+                    "timezone_offset_hours": payload.timezone_offset_hours,
+                    "opening": opening,
+                }
+                if cron
+                else None
+            )
+
+            try:
+                schedule = await agent_turn_service.sync_shift_schedule(
+                    session,
+                    agent=row,
+                    owner_user_id=identity.user_id,
+                    actor_id=identity.user_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - cron 写错要转成 400 而不是 500
+                raise HTTPException(status_code=400, detail=f"班次配置不合法：{exc}") from exc
+
+            await write_audit_event(
+                session,
+                event_type="agent_updated",
+                tenant_id=identity.tenant_id,
+                actor_id=identity.user_id,
+                resource_type="agent",
+                resource_id=str(row.id),
+                metadata={
+                    "name": row.name,
+                    "shift_before": before,
+                    "shift_after": row.shift_json,
+                    "schedule_id": str(schedule.id) if schedule is not None else None,
+                },
+            )
+
+            await session.refresh(row)
+            await session.commit()
+            return await _shift_response(session, agent=row)
+
+
+async def _shift_response(
+    session: AsyncSession, *, agent: Agent
+) -> AgentShiftResponse:
+    """把「配置 + 调度行 + 总开关」三件事合成一份回答。
+
+    总开关单独给一个字段而不是把 `enabled` 置假：人需要知道「我配好了，
+    但平台把它关了」与「我没配」是两件事。
+    """
+    from app.core.config import settings
+    from app.models.task import Schedule, SchedulePurpose
+
+    shift = agent.shift_json or {}
+    row = await session.scalar(
+        select(Schedule).where(
+            Schedule.agent_name == agent.name,
+            Schedule.purpose == SchedulePurpose.AGENT_TURN,
+        )
+    )
+
+    return AgentShiftResponse(
+        agent=agent.name,
+        cron=str(shift.get("cron") or ""),
+        timezone_offset_hours=int(shift.get("timezone_offset_hours") or 8),
+        opening=str(shift.get("opening") or ""),
+        schedule_id=str(row.id) if row is not None else None,
+        enabled=bool(row is not None and row.enabled),
+        next_fire_at=row.next_fire_at if row is not None else None,
+        turn_enabled=bool(settings.agent_turn_enabled),
+    )
 
 
 @router.delete("/{ref}", status_code=status.HTTP_204_NO_CONTENT)

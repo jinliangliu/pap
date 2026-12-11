@@ -41,6 +41,11 @@ class AgentItem(APIModel):
     # 只有 active 能被对话选中。页面据此决定下拉里是否可选。
     usable: bool = False
 
+    # 班次。None = 这个 Agent 还没配班次，它只是一个能对话的角色。
+    # 与 `schedules` 行的关系：这里是人编辑的那一份，行是执行用的那一份，
+    # 保存时同步（`agent_turn_service.sync_shift_schedule`）。
+    shift: dict | None = None
+
 
 class AgentListResponse(APIModel):
     items: list[AgentItem] = Field(default_factory=list)
@@ -94,6 +99,35 @@ class AgentUpdateRequest(APIModel):
 
 class AgentStatusRequest(APIModel):
     status: str = Field(pattern=r"^(draft|active|disabled)$")
+
+
+class AgentShiftRequest(APIModel):
+    """设置一个岗位的班次。
+
+    `cron` 传空串表示**取消班次**（停用而不是删除，见
+    `agent_turn_service.sync_shift_schedule`）。
+    """
+
+    # 标准 5 段 cron。不做格式校验的重复实现：`parse_cron` 是唯一口径，
+    # 这里只挡住明显不合理的长度。
+    cron: str = Field(default="", max_length=128)
+    timezone_offset_hours: int = Field(default=8, ge=-12, le=14)
+    # 岗位自己的开场白。必填非空是刻意的：空开场白会让模型自由发挥，
+    # 每天结论口径不同，横向比较无从谈起。
+    opening: str = Field(default="", max_length=2000)
+
+
+class AgentShiftResponse(APIModel):
+    agent: str
+    cron: str = ""
+    timezone_offset_hours: int = 8
+    opening: str = ""
+    # 落成之后的班次行状态。null = 没有生效的班次（未配置或已停用）。
+    schedule_id: str | None = None
+    enabled: bool = False
+    next_fire_at: datetime | None = None
+    # 总开关关着时明确告诉界面：班次存下来了，但不会真的跑。
+    turn_enabled: bool = False
 
 
 class AgentCapabilityTool(APIModel):

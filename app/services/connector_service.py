@@ -232,8 +232,20 @@ def validate_base_url(kind: ConnectorKind, base_url: str) -> str:
     if kind == ConnectorKind.MCP:
         if not text:
             raise ConnectorConfigError("MCP 连接器必须填写端点地址（通常以 /mcp 结尾）。")
+        if text.startswith("stdio:"):
+            # 本地进程内 MCP（文件系统、Git 等）。命令必须是服务端配置，
+            # 不来自模型；解析在这里做一次，避免把坏命令留到调用时才炸。
+            from app.integrations.mcp_client import McpError, parse_stdio_target
+
+            try:
+                parse_stdio_target(text)
+            except McpError as exc:
+                # 配置入口只认自己的错误类型：直接抛 McpError 会让 API 层
+                # 的 _bad_request 漏掉，前端收到 500 而不是 400。
+                raise ConnectorConfigError(str(exc)) from exc
+            return text
         if not text.startswith(("http://", "https://")):
-            raise ConnectorConfigError("端点地址只支持 http 或 https。")
+            raise ConnectorConfigError("端点地址只支持 http/https，或 stdio:<command> [args...]。")
         return text
 
     if not text:
@@ -513,7 +525,10 @@ async def _check_mcp(
     secret: str | None,
     timeout_seconds: float | None = None,
 ) -> tuple[str, str]:
-    if connector.auth_type != ConnectorAuthType.NONE and not secret:
+    # stdio 是本地进程，没有 HTTP 端点也没有令牌；把它当成需要凭据的远端
+    # 会让「没配令牌」永远检查失败，而那根本不是它的问题。
+    is_stdio = connector.base_url.strip().startswith("stdio:")
+    if not is_stdio and connector.auth_type != ConnectorAuthType.NONE and not secret:
         return HEALTH_ERROR, "尚未配置凭据，无法校验。"
 
     try:

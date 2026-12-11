@@ -88,6 +88,11 @@ class ChatResponse(APIModel):
         "completed",
         "needs_input",
         "awaiting_approval",
+        # 办到一半卡在人这一步，但**没有**生成审批单（无人值守），
+        # 与 `awaiting_approval` 的区别是「现在没有可点的卡片」。
+        # 客户端看到它应当提示「需要你发起」，而不是渲染确认框——
+        # 没有 approval_id 的确认框点下去只会报「审批单不存在」。
+        "needs_human",
         "error",
         "rejected",
     ]
@@ -99,6 +104,11 @@ class ChatResponse(APIModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     ocr_text: str | None = None
     error_category: str | None = None
+
+    # 本轮工具失败观测，只给服务端内部用（记忆抽取的结构化排除依据）。
+    # `exclude=True`：它不是 API 契约的一部分，不该出现在响应 JSON 里——
+    # 一旦出现在响应里，就会有人开始依赖它，之后再改就是破坏性变更。
+    tool_failures: list[dict[str, Any]] = Field(default_factory=list, exclude=True)
     # 两条消息在库里的落库时刻。前端气泡上标的是这个值，不是浏览器本地时钟——
     # 否则同一句话「刚发出去」和「刷新后」会显示两个时间（客户端时钟不一定准）。
     user_message_at: datetime | None = None

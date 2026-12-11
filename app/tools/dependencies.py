@@ -6,6 +6,7 @@ from functools import lru_cache
 from app.services.audit_service import DbAuditSink
 from app.services.authorization_service import DbStationAuthorizer
 from app.services.rate_limit_service import get_rate_limiter
+from app.tools.builtins.acp_tools import build_acp_tools
 from app.tools.builtins.artifact_tools import build_artifact_tools
 from app.tools.builtins.delegate_tools import build_delegate_tools
 from app.tools.builtins.demo_tools import build_demo_tools
@@ -57,6 +58,10 @@ def get_tool_gateway() -> ToolGateway:
         # 产物：把生成的内容落成文件，绑当前会话。
         # 没有它，上一轮生成的表就只是回答里的一段文本，下一轮引用不到。
         *build_artifact_tools(),
+        # 编程智能体（ACP）：未启用时返回空列表，工具根本不存在。
+        # 提交是 write + 审批；查状态是只读。两者分开是因为一次改代码
+        # 十几分钟，装不进任何一个工具超时。
+        *build_acp_tools(),
     ):
         gateway.register_tool(tool)
 

@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 660" width="680" height="660" role="img" font-family="'PingFang SC','Microsoft YaHei',system-ui,sans-serif">
+<title>数字员工：三处缺口与四段推进</title>
+<desc>平台已有的骨架（Agent 即数据、工具边界、审批、委派、观测）与数字员工缺的三件东西：岗位、主动性、交付。下半部是四段推进与判据。</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+</defs>
+<rect width="680" height="660" fill="#FFFFFF"/>
+
+<text x="40" y="28" font-size="12" fill="#5F5E5A">数字员工＝有岗位的 Agent：自己会开工、会找人、干过的活留下凭证。不涉及形象渲染。</text>
+
+<!-- 上半：已有 vs 缺 -->
+<text x="40" y="58" font-size="11.5" fill="#2C2C2A">已经有的（不用重做）</text>
+
+<rect x="40" y="70" width="130" height="58" rx="7" fill="#E1F5EE" stroke="#9FE1CB" stroke-width="0.5"/>
+<text x="105" y="90" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#0F6E56">Agent 即数据</text>
+<text x="105" y="108" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#0F6E56">库里一行，可编辑</text>
+
+<rect x="180" y="70" width="130" height="58" rx="7" fill="#E1F5EE" stroke="#9FE1CB" stroke-width="0.5"/>
+<text x="245" y="90" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#0F6E56">工具边界</text>
+<text x="245" y="108" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#0F6E56">目录按边界裁剪</text>
+
+<rect x="320" y="70" width="130" height="58" rx="7" fill="#E1F5EE" stroke="#9FE1CB" stroke-width="0.5"/>
+<text x="385" y="90" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#0F6E56">审批与核验</text>
+<text x="385" y="108" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#0F6E56">写前停、写后读回</text>
+
+<rect x="460" y="70" width="180" height="58" rx="7" fill="#E1F5EE" stroke="#9FE1CB" stroke-width="0.5"/>
+<text x="505" y="90" text-anchor="middle" dominant-baseline="central" font-size="11" fill="#0F6E56">委派 · 观测 · 记忆</text>
+<text x="505" y="108" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#0F6E56">trace · 长期偏好</text>
+
+<!-- 缺 -->
+<text x="40" y="152" font-size="11.5" fill="#A32D2D">缺的三件（这才是这一阶段要做的事）</text>
+
+<rect x="40" y="164" width="190" height="100" rx="7" fill="#FCEBEB" stroke="#F7C1C1" stroke-width="0.5"/>
+<text x="56" y="182" font-size="11.5" fill="#A32D2D">① 岗位</text>
+<text x="56" y="200" font-size="10" fill="#A32D2D">没有「职责 + 班次 + 汇报线」。</text>
+<text x="56" y="215" font-size="10" fill="#A32D2D">agents 只有 description 一句话，</text>
+<text x="56" y="230" font-size="10" fill="#A32D2D">Schedule 绑的是 workspace，</text>
+<text x="56" y="245" font-size="10" fill="#A32D2D">不是 Agent。</text>
+
+<rect x="244" y="164" width="190" height="104" rx="7" fill="#FCEBEB" stroke="#F7C1C1" stroke-width="0.5"/>
+<text x="260" y="182" font-size="11.5" fill="#A32D2D">② 主动性</text>
+<text x="260" y="200" font-size="10" fill="#A32D2D">只能「你问它答」。没有任何</text>
+<text x="260" y="215" font-size="10" fill="#A32D2D">路径让一个 Agent 在没有人</text>
+<text x="260" y="230" font-size="10" fill="#A32D2D">提问时自己开一轮对话。</text>
+<text x="260" y="245" font-size="10" fill="#A32D2D">定时只跑文档/代码沙箱。</text>
+
+<rect x="448" y="164" width="192" height="104" rx="7" fill="#FCEBEB" stroke="#F7C1C1" stroke-width="0.5"/>
+<text x="464" y="182" font-size="11.5" fill="#A32D2D">③ 交付</text>
+<text x="464" y="200" font-size="10" fill="#A32D2D">结果只回到它自己的会话列表，</text>
+<text x="464" y="215" font-size="10" fill="#A32D2D">不会主动找到人。投递只有</text>
+<text x="464" y="230" font-size="10" fill="#A32D2D">「调一个写工具」这一条，</text>
+<text x="464" y="245" font-size="10" fill="#A32D2D">没有「通知某人」。</text>
+
+<!-- 一句话判据 -->
+<rect x="40" y="276" width="600" height="46" rx="7" fill="#FAEEDA" stroke="#FAC775" stroke-width="0.5"/>
+<text x="56" y="296" font-size="11" fill="#854F0B">判据：去掉「主动性」这一件，剩下的只是「一个更好用的助手」——那就不是数字员工。</text>
+<text x="56" y="312" font-size="10" fill="#854F0B">所以 P0 必须先打通「没有人提问也能跑完一轮」，其余都要排在它后面。</text>
+
+<!-- 下半：四段 -->
+<text x="40" y="352" font-size="11.5" fill="#2C2C2A">四段推进，每段的开工判据是上一段暴露的问题</text>
+
+<rect x="40" y="364" width="146" height="84" rx="7" fill="#E6F1FB" stroke="#85B7EB" stroke-width="0.5"/>
+<text x="113" y="384" text-anchor="middle" dominant-baseline="central" font-size="11.5" fill="#0C447C">P0 能自己开工</text>
+<text x="113" y="402" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#185FA5">班次 → 唤醒 Agent</text>
+<text x="113" y="418" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#185FA5">跑完一轮，可只读</text>
+<text x="113" y="432" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#185FA5">结果落回会话</text>
+
+<path d="M186 402 H198" fill="none" stroke="#B4B2A9" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+<rect x="200" y="364" width="146" height="84" rx="7" fill="#E6F1FB" stroke="#85B7EB" stroke-width="0.5"/>
+<text x="273" y="384" text-anchor="middle" dominant-baseline="central" font-size="11.5" fill="#0C447C">P1 会找人</text>
+<text x="273" y="402" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#185FA5">结果推到人眼前</text>
+<text x="273" y="418" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#185FA5">「待你处理」列表</text>
+<text x="273" y="432" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#185FA5">无人值守不卡死</text>
+
+<path d="M346 402 H358" fill="none" stroke="#B4B2A9" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+<rect x="360" y="364" width="146" height="84" rx="7" fill="#FAEEDA" stroke="#FAC775" stroke-width="0.5"/>
+<text x="433" y="384" text-anchor="middle" dominant-baseline="central" font-size="11.5" fill="#854F0B">P2 可考核</text>
+<text x="433" y="402" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#854F0B">岗位看板：交了多少</text>
+<text x="433" y="418" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#854F0B">办成多少、花了多少</text>
+<text x="433" y="432" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#854F0B">成本进账单</text>
+
+<path d="M506 402 H518" fill="none" stroke="#B4B2A9" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+<rect x="520" y="364" width="120" height="84" rx="7" fill="#F1EFE8" stroke="#D3D1C7" stroke-width="0.5"/>
+<text x="580" y="384" text-anchor="middle" dominant-baseline="central" font-size="11.5" fill="#2C2C2A">P3 岗位化</text>
+<text x="580" y="402" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#5F5E5A">多人 / 多岗协作</text>
+<text x="580" y="418" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#5F5E5A">交接与替班</text>
+<text x="580" y="432" text-anchor="middle" dominant-baseline="central" font-size="10" fill="#5F5E5A">按岗定权限</text>
+
+<!-- 判据表 -->
+<path d="M40 464 H640" fill="none" stroke="#E3E1D9" stroke-width="1"/>
+<text x="40" y="484" font-size="11.5" fill="#2C2C2A">每段的开工判据</text>
+
+<text x="40" y="506" font-size="10" fill="#5F5E5A">P0</text>
+<text x="76" y="506" font-size="10" fill="#888780">出现「每天/每周固定要看一次」的诉求，且答案多数时候一样——说明它现在缺的是「按时」，不是「更聪明」。</text>
+
+<text x="40" y="526" font-size="10" fill="#5F5E5A">P1</text>
+<text x="76" y="526" font-size="10" fill="#888780">P0 跑起来后，出现「它跑完了我不知道」或「结果我又去翻会话才找到」——那时才需要推送。</text>
+
+<text x="40" y="546" font-size="10" fill="#5F5E5A">P2</text>
+<text x="76" y="546" font-size="10" fill="#888780">同时有两个以上岗位在跑，且有人问「哪个岗位在空转/白花钱」——单岗位时看会话就够了。</text>
+
+<text x="40" y="566" font-size="10" fill="#5F5E5A">P3</text>
+<text x="76" y="566" font-size="10" fill="#888780">一个岗位的活已经需要两个人分（白天/夜间、或按站点分片）——在此之前都是过度设计。</text>
+
+<!-- 不做 -->
+<rect x="40" y="578" width="600" height="28" rx="7" fill="#FCEBEB" stroke="#F7C1C1" stroke-width="0.5"/>
+<text x="56" y="594" font-size="10" fill="#A32D2D">不做：形象渲染 / 语音合成 / 实时视频 / 拟人化人格扮演——这些不改善「它把活干完了没有」，只增加幻觉面。</text>
+
+<text x="40" y="630" font-size="10" fill="#B4B2A9">来源：docs/DIGITAL_EMPLOYEE.md · task.py（Schedule 无 agent 字段）· chat_service.py（仅请求驱动）</text>
+</svg>

@@ -64,18 +64,25 @@ OCR_OBSERVATION_TOOL_NAMES = frozenset({"ocr_document", "ocr_image"})
 # 会话的 channel：表示「从哪个入口开始的」。
 CHANNEL_API = "api"
 CHANNEL_STUDIO = "studio"
+# 由岗位班次发起。对话台显式只要 `api`，所以这一档默认不混进人的会话列表；
+# P1 的「岗位收件箱」是另一个列表，按这个值取。
+CHANNEL_AGENT = "agent"
 
 
-def _channel_of(boundary: AgentBoundary | None) -> str:
+def _channel_of(boundary: AgentBoundary | None, *, unattended: bool = False) -> str:
     """这条会话算哪个入口的。
 
     构建助手在控制台里有自己的面板，它开出来的会话不该混进对话台的列表，
     所以单独记一个 channel。按「由哪个 Agent 应答」判断而不是让客户端报一个
     字段：客户端随便填的话，这个筛选值就变成了用户自己贴的标签。
 
-    目前内置的只有构建助手一个；以后再多一个内置 Agent，这里要改成按名字映射，
-    而不是继续用「是不是助手」这一个布尔。
+    岗位班次（`unattended=True`）同理，且**必须优先**：它跑的是某个岗位，
+    但归属由「有没有人在场」定的，不是由 Agent 是谁定的。放在这里而不是
+    调用方预建会话，是因为 channel 只在会话创建时写一次——预建等于把
+    「谁决定 channel」拆成两处，漏一处就会在某个入口上静默退回 `api`。
     """
+    if unattended:
+        return CHANNEL_AGENT
     if boundary is not None and agent_service.is_studio_agent_name(boundary.agent_name):
         return CHANNEL_STUDIO
     return CHANNEL_API
@@ -396,7 +403,15 @@ class ChatService:
         attachments: list | None = None,
         boundary: AgentBoundary | None = None,
         workflow: str | None = None,
+        unattended: bool = False,
     ) -> ChatResponse:
+        """跑一轮对话。
+
+        `unattended=True` 表示**没有人在场**（岗位班次）。它只影响一件事：
+        撞上写操作时不生成审批单，而是以 `needs_human` 收尾并把「要做什么、
+        为什么」写进答复。审批本身不因此放宽——图内执行仍走网关校验，
+        缺的只是「现在有没有人去点那张卡」。
+        """
         client_id = validate_client_thread_id(thread_id)
 
         with tenant_scope(identity.tenant_id):
@@ -407,6 +422,7 @@ class ChatService:
                 attachments=attachments,
                 boundary=boundary or agent_service.BASELINE,
                 workflow=workflow,
+                unattended=unattended,
             )
 
     async def _handle_message(
@@ -418,6 +434,7 @@ class ChatService:
         attachments: list | None = None,
         boundary: AgentBoundary | None = None,
         workflow: str | None = None,
+        unattended: bool = False,
     ) -> ChatResponse:
         boundary = boundary or agent_service.BASELINE
 
@@ -493,6 +510,7 @@ class ChatService:
                 trace=trace,
                 boundary=boundary,
                 workflow=workflow,
+                unattended=unattended,
             )
 
         # 记忆抽取排在回答落地之后：它要读完整的一问一答，
@@ -507,6 +525,9 @@ class ChatService:
                 thread_id=internal_thread,
                 user_message=message,
                 answer=response.answer,
+                # 把这一轮的系统错误带过去：抽取解析后据此剔除
+                # 「把工具报错当成用户事实」的候选。
+                tool_failures=response.tool_failures,
             )
 
         return response
@@ -595,6 +616,21 @@ class ChatService:
                     reply_id = reply.id
                     reply_at = reply.created_at
 
+        # 追问锚点也要清。`/clear` 不进执行图，checkpoint 里那份「上一轮问了
+        # 什么」会原样留着；下一轮若与本轮旧选项撞上几个字，就会被当成回答，
+        # 把清空后的新话题接回一个已经不存在的追问上。
+        try:
+            await get_agent_graph().aupdate_state(
+                {"configurable": {"thread_id": internal_thread}},
+                {
+                    "pending_clarify": None,
+                    "clarify_rounds": 0,
+                    "clarify_answer": None,
+                },
+            )
+        except Exception:  # noqa: BLE001 - 清不掉只影响下一轮的锚点，不阻断清空
+            logger.warning("清理追问锚点失败，已忽略。", exc_info=True)
+
         return ChatResponse(
             thread_id=client_thread,
             # 没有 run：这不是一次「运行」。建一条 run 会让观测页多出一条
@@ -622,6 +658,7 @@ class ChatService:
         trace: Any,
         boundary: AgentBoundary | None = None,
         workflow: str | None = None,
+        unattended: bool = False,
     ) -> ChatResponse:
         """一轮对话的实体：落库 → 跑图 → 收尾。
 
@@ -637,7 +674,7 @@ class ChatService:
                         user_id=identity.user_id,
                         thread_id=internal_thread,
                         title=message[:60],
-                        channel=_channel_of(boundary),
+                        channel=_channel_of(boundary, unattended=unattended),
                     )
 
                     # 本条之前上传过的材料：附件是会话资产，跨轮可读，
@@ -730,6 +767,10 @@ class ChatService:
             # 它在子图里执行时会把深度与环的记录清掉，委派链当场失效。
             "delegation_path": [],
             "delegation_count": 0,
+            # 这一轮有没有人在场。岗位班次为 True：撞上写操作不开审批单，
+            # 改以 `needs_human` 收尾。写进状态而不是放进边界：它不是权限，
+            # 而是「现在有没有人去点确认卡」这个事实，会随 checkpoint 持久化。
+            "unattended_turn": bool(unattended),
             **_agent_state(boundary or agent_service.BASELINE),
         }
 
@@ -971,6 +1012,7 @@ class ChatService:
             error_category=error_category,
             user_message_at=user_message_at,
             assistant_message_at=assistant_message.created_at,
+            tool_failures=_failure_observations(result),
         )
 
     async def _run_workflow_turn(
@@ -1624,12 +1666,40 @@ class ChatService:
             )
 
 
+def _failure_observations(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """从执行图状态里取本轮的工具失败，供记忆抽取做结构化排除。
+
+    只取 `success=False` 的观测，最多五条、每条截断——抽取只需要判断
+    「候选是不是在复述这次错误」，不需要完整堆栈。
+    """
+    observations = result.get("tool_observations") or []
+    failures: list[dict[str, Any]] = []
+
+    for item in observations:
+        if not isinstance(item, dict) or item.get("success"):
+            continue
+        failures.append(
+            {
+                "tool": str(item.get("tool_name") or item.get("tool") or "")[:64],
+                "error_code": str(item.get("error_code") or "")[:64],
+                # 观测里正文叫 `text`（见 nodes.py 的 observation 构造）。
+                "message": str(item.get("text") or item.get("message") or "")[:300],
+            }
+        )
+        if len(failures) >= 5:
+            break
+
+    return failures
+
+
 def _response_status(result: dict[str, Any]) -> str:
     """把执行图的 intent 折成对外状态。
 
-    三种结果不能合并：`error` 是没办成且原因在系统侧，`needs_input`
-    是没办成且原因在信息不全，`completed` 是办成了。前两种混进 `completed`
-    之后，程序化调用方（MCP 委派、编排节点）会把一句反问当成结论转述出去。
+    四种结果不能合并：`error` 是没办成且原因在系统侧，`needs_input`
+    是没办成且原因在信息不全，`completed` 是办成了，`needs_human` 是
+    「办到一半卡在等人点头」。前三种混进 `completed` 之后，程序化调用方
+    （MCP 委派、编排节点）会把一句反问当成结论转述出去；最后一种混进去
+    则会把「什么都没写」当成「已经办了」——这是最贵的一种误报。
     """
     intent = result.get("intent")
 
@@ -1637,6 +1707,10 @@ def _response_status(result: dict[str, Any]) -> str:
         return "error"
     if intent == "clarify":
         return "needs_input"
+    # 无人值守撞上写操作。`execution_status` 由审批节点写，比 intent 更具体：
+    # intent 仍是 `write_tool`（模型确实想写），而「没写成」这件事只在这里。
+    if str(result.get("execution_status") or "") == "needs_human":
+        return "needs_human"
 
     return "completed"
 

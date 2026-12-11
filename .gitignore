@@ -49,3 +49,6 @@ docs/*_by_PaddleOCR-VL-*.md
 
 # 脱敏映射表含真实地址与账号，只在本机
 scripts/_identifiers.local.py
+
+# 临时调试产物（本地排查用，绝不入库）
+.tmp_*

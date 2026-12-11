@@ -59,6 +59,9 @@ class AuditEventType(str, enum.Enum):
     # 与 UPLOADED 分开：一个是用户传上来的材料，一个是 Agent 自己生成的结论。
     # 混成一个事件类型，事后就分不清「这份 PDF 是谁放进来的」。
     ARTIFACT_CREATED = "artifact_created"
+    # 产物被改写。与 CREATED 分开：回读核验靠前后摘要对比，
+    # 混成一个事件就答不出「这次改动到底改了什么」。
+    ARTIFACT_UPDATED = "artifact_updated"
 
     # 智能体的定义变了（职责 / 工具边界 / 启停），是治理事件，必须能按类型筛。
     AGENT_CREATED = "agent_created"
@@ -106,6 +109,10 @@ class AuditEventType(str, enum.Enum):
     TASK_FAILED = "task_failed"
     TASK_CANCELLED = "task_cancelled"
     TASK_UNKNOWN = "task_unknown"
+    # 无人值守的一轮停在写操作上：收尾了，但什么都没执行。
+    # 与 TASK_FAILED 分开：这条要能单独数出来「有多少活卡在人这里」，
+    # 混进失败桶就变成「平台老出错」而不是「人没来得及批」。
+    TASK_NEEDS_HUMAN = "task_needs_human"
 
     ADMIN_ACTION = "admin_action"
     SECURITY_EVENT = "security_event"

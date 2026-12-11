@@ -129,6 +129,16 @@ class Document(TenantScoped, Base):
         default=dict,
     )
 
+    # 所属知识集合（「库」）。空 = 默认集合，沿用全局分块参数。
+    #
+    # 为什么要这一列：标准、工单、手册的合适切片粒度不一样。参数挂在集合上、
+    # 文档只记归属，重建时按集合取参数，不会出现「同一份文档两次入库切法不同」。
+    collection: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        index=True,
+    )
+
     indexed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -219,6 +229,24 @@ class DocumentChunk(TenantScoped, Base):
         unique=True,
     )
 
+    # 父块归属。检索命中子块、返回父块，是「照着做」不断章的前提：
+    # 512 字的子块适合定位，但一页操作步骤被切在两步中间时，只给子块
+    # 等于让人拿着半句话去执行。
+    #
+    # `parent_content` 在**每个子块上冗余一份**：这样检索层不需要为了
+    # 取父块再回库查一次（BM25 是内存索引，每命中一条都回库会把
+    # 「一次问答几十毫秒」变成几百毫秒）。代价是存储放大 3–4 倍，
+    # 对于万级切片以内可以接受；真要省空间，应当改成独立父块表，
+    # 而不是让检索路径多一次往返。
+    parent_index: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    parent_content: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
     metadata_json: Mapped[dict] = mapped_column(
         JSON,
         nullable=False,
@@ -239,6 +267,58 @@ class DocumentChunk(TenantScoped, Base):
 
     document: Mapped[Document] = relationship(
         back_populates="chunks",
+    )
+
+
+class KnowledgeCollection(TenantScoped, Base):
+    """一个知识集合（库）的索引参数。
+
+    为什么参数要挂在集合上而不是全局常量：标准条文按 800 字切刚好，
+    工单记录往往 200 字就有完整语义，设备手册一页操作步骤要 2000 字
+    才不断章。用一套参数切所有语料，总有一类检索质量明显更差，而
+    调参又会把另一类调坏。
+
+    不存在集合行时用默认参数（`ingest.CHUNK_SIZE` / `PARENT_CHUNK_SIZE`），
+    所以旧数据与未分类文档的行为不变。
+    """
+
+    __tablename__ = "knowledge_collections"
+    __table_args__ = (
+        Index(
+            "ix_knowledge_collections_tenant_name",
+            "tenant_id",
+            "name",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    # 子块（参与 BM25 与引用定位）与父块（回给模型的上下文）。
+    chunk_size: Mapped[int] = mapped_column(Integer, nullable=False, default=512)
+    parent_chunk_size: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2048
+    )
+    chunk_overlap: Mapped[int] = mapped_column(Integer, nullable=False, default=80)
+
+    # 关闭后该集合的文档仍可检索，只是不再生成父块——用于「一条记录就是
+    # 一个完整语义」的语料，省掉一层没有收益的放大。
+    parent_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
     )
 
 

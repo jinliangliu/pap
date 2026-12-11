@@ -29,6 +29,34 @@ class MemoryItem(APIModel):
     created_at: datetime
     updated_at: datetime
     expires_at: datetime | None = None
+    # 原话证据。空数组 = 老数据或用户直接录入，不代表「没有依据」。
+    evidence: list[dict] = Field(default_factory=list)
+
+
+class MemoryRevisionItem(APIModel):
+    """一次记忆变更。`after_*` 为空表示退役（没有后继状态）。"""
+
+    id: uuid.UUID
+    memory_id: uuid.UUID
+    kind: str
+    before_title: str
+    before_content: str
+    before_type: str
+    before_confidence: float
+    before_status: str
+    after_title: str | None = None
+    after_content: str | None = None
+    after_type: str | None = None
+    after_confidence: float | None = None
+    after_status: str | None = None
+    successor_id: uuid.UUID | None = None
+    actor: str
+    reason: str
+    created_at: datetime
+
+
+class MemoryRevisionListResponse(APIModel):
+    items: list[MemoryRevisionItem] = Field(default_factory=list)
 
 
 class MemoryListResponse(APIModel):

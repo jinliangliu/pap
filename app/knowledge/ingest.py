@@ -82,14 +82,23 @@ EXCLUDED_FILE_PATTERNS = (
     "*.pyc",
 )
 
-CHUNK_SIZE = 800
-CHUNK_OVERLAP = 120
+# 子块：参与 BM25 与引用定位。512 字左右刚好是「一段完整操作步骤」的量级。
+CHUNK_SIZE = 512
+CHUNK_OVERLAP = 80
+
+# 父块：命中子块后回给模型的上下文。一页操作步骤常跨两三个子块，
+# 只给子块会让人拿着半句话去执行——这是「切片形态只影响能否照着做」。
+PARENT_CHUNK_SIZE = 2048
 
 # 切片规则每次改动都要 +1。增量判定的「内容哈希相同 + 切片数相同」看不出
 # 「切法变了」：一篇只有一个标题、切出来仍是 1 片的文档，section 从
 # 「第 1 段」变成「技术原则」，两条判据都不变，会被误判为 unchanged 永远不重建。
 # 这个版本号写进 documents.metadata_json，跟着一起比。
-CHUNKER_VERSION = 2
+#
+# v3：子块 800→512、overlap 120→80，并引入父块。切片文本变了，
+# 旧文档必须整库重建，否则同一批语料里两种切法混在一起，
+# 「为什么这篇召回好那篇差」会变成一场没人能复现的争论。
+CHUNKER_VERSION = 3
 
 # Markdown h1–h3，以及中文编号标题（「一、启动前检查」）。
 # 不认「1. xxx」：那是正文里的有序列表，认了会把操作手册切成一堆碎片。
@@ -152,6 +161,10 @@ class ParsedDocument:
     # 与 chunks 一一对应的小节标题。检索引用展示的就是它，
     # 「第 1 段」这种标签对用户没有任何定位价值。
     sections: list[str]
+    # 与 chunks 一一对应的父块归属与父块正文。
+    # parent_indexes 全 0 且 parents 为空 = 没启用父块。
+    parent_indexes: list[int] = field(default_factory=list)
+    parents: list[str] = field(default_factory=list)
     chunker_version: int = CHUNKER_VERSION
     # 与 slices 对应的标签（标准号 / 文档类型 / 主题词）。切片级冗余一份，
     # 是为了检索与老化判定不必回头按 document_id 再查一次文档行。
@@ -159,6 +172,8 @@ class ParsedDocument:
     # 各阶段的产物量快照，原样写进 documents.metadata_json["pipeline"]。
     # 不在这里做聚合，也不在读取时推算——入库那一刻的数字只有这一次能拿到。
     pipeline: dict[str, Any] = field(default_factory=dict)
+    # 所属集合；None = 默认集合。
+    collection: str | None = None
 
     @property
     def chunk_count(self) -> int:
@@ -210,6 +225,12 @@ def split_text(text: str, chunk_size: int = CHUNK_SIZE) -> list[str]:
 class Section:
     text: str
     section: str
+    # 父块归属。`parent_index` 相同的子块共用同一段 `parent_text`。
+    parent_index: int = 0
+    parent_text: str = ""
+    # 父块归组的键。不能直接用 `section`：同一节被切成多片时 section 会带上
+    # 「（2/4）」后缀，拿它比较等于「每片都是一节」，父块永远只有一个子块。
+    group: str = ""
 
 
 def _heading_of(line: str) -> tuple[int, str] | None:
@@ -228,7 +249,67 @@ def _heading_of(line: str) -> tuple[int, str] | None:
     return None
 
 
-def split_document(text: str, chunk_size: int = CHUNK_SIZE) -> list[Section]:
+def _with_parents(
+    children: list[Section], parent_size: int
+) -> list[Section]:
+    """把连续子块按 `parent_size` 归组，回填 parent_index / parent_text。
+
+    归组不跨节：一个父块里混进两节内容，模型读到的就是「A 节开头 + B 节结尾」，
+    比只给子块更糟。所以按 section 变化断开，再在节内按长度累加。
+
+    `parent_size <= 0` 表示这个集合不要父块，原样返回。
+    """
+    if parent_size <= 0:
+        return children
+
+    result: list[Section] = []
+    buffer: list[Section] = []
+    buffer_len = 0
+    parent_index = 0
+    current_section: str | None = None
+
+    def flush() -> list[Section]:
+        nonlocal parent_index, buffer_len
+        if not buffer:
+            return []
+
+        merged = "\n".join(item.text for item in buffer)
+        index = parent_index
+        parent_index += 1
+        buffer_len = 0
+        rows = [
+            Section(
+                text=item.text,
+                section=item.section,
+                parent_index=index,
+                parent_text=merged,
+            )
+            for item in buffer
+        ]
+        buffer.clear()
+        return rows
+
+    for child in children:
+        key = child.group or child.section
+        section_changed = current_section is not None and key != current_section
+        too_long = buffer and buffer_len + len(child.text) > parent_size
+
+        if section_changed or too_long:
+            result.extend(flush())
+
+        current_section = key
+        buffer.append(child)
+        buffer_len += len(child.text)
+
+    result.extend(flush())
+    return result
+
+
+def split_document(
+    text: str,
+    chunk_size: int = CHUNK_SIZE,
+    parent_size: int = PARENT_CHUNK_SIZE,
+) -> list[Section]:
     """按标题分节，再在节内按自然段切片。
 
     标题行**留在正文里**：BM25 命中标题词本来就是强相关信号，丢掉反而变差。
@@ -273,10 +354,13 @@ def split_document(text: str, chunk_size: int = CHUNK_SIZE) -> list[Section]:
         blocks.append((current_label, current_lines))
 
     if not seen_heading:
-        return [
-            Section(text=piece, section=f"第 {index + 1} 段")
-            for index, piece in enumerate(split_text(text, chunk_size))
-        ]
+        return _with_parents(
+            [
+                Section(text=piece, section=f"第 {index + 1} 段")
+                for index, piece in enumerate(split_text(text, chunk_size))
+            ],
+            parent_size,
+        )
 
     result: list[Section] = []
 
@@ -291,9 +375,9 @@ def split_document(text: str, chunk_size: int = CHUNK_SIZE) -> list[Section]:
 
         for index, piece in enumerate(pieces):
             name = base if len(pieces) == 1 else f"{base}（{index + 1}/{len(pieces)}）"
-            result.append(Section(text=piece, section=name[:200]))
+            result.append(Section(text=piece, section=name[:200], group=base))
 
-    return result
+    return _with_parents(result, parent_size)
 
 
 def _extract_pdf(source: str | Path | BinaryIO) -> str:
@@ -495,6 +579,9 @@ def build_document(
     meta: dict[str, str] | None = None,
     acl_hint: str | None = None,
     pre_stats: dict[str, Any] | None = None,
+    chunk_size: int = CHUNK_SIZE,
+    parent_size: int = PARENT_CHUNK_SIZE,
+    collection: str | None = None,
 ) -> ParsedDocument:
     """把已抽取的正文变成可写入的文档。
 
@@ -510,7 +597,7 @@ def build_document(
     if not body:
         raise KnowledgeIngestError("文档没有可索引的正文。")
 
-    sections = split_document(body)
+    sections = split_document(body, chunk_size=chunk_size, parent_size=parent_size)
     chunks = [item.text for item in sections]
     limit = _chunk_limit()
 
@@ -541,8 +628,12 @@ def build_document(
         chunks=chunks,
         sections=[item.section for item in sections],
         chunker_version=CHUNKER_VERSION,
-        chunk_size=CHUNK_SIZE,
+        chunk_size=chunk_size,
     )
+
+    parent_map: dict[int, str] = {}
+    for item in sections:
+        parent_map.setdefault(item.parent_index, item.parent_text)
 
     return ParsedDocument(
         logical_id=logical_id,
@@ -556,14 +647,27 @@ def build_document(
         acl=_document_acl(acl_hint or source_uri, meta or {}),
         chunks=chunks,
         sections=[item.section for item in sections],
+        parent_indexes=[item.parent_index for item in sections],
+        parents=[parent_map[index] for index in sorted(parent_map)],
         chunker_version=CHUNKER_VERSION,
         tags=tags.tags,
         pipeline=snapshot,
+        collection=collection,
     )
 
 
-def parse_path(path: Path, root: Path, *, source_type: str = SOURCE_DIRECTORY) -> ParsedDocument:
-    """解析目录里的一个文件；调用方负责先做排除与大小判断。"""
+def parse_path(
+    path: Path,
+    root: Path,
+    *,
+    source_type: str = SOURCE_DIRECTORY,
+    configs: dict[str, Any] | None = None,
+) -> ParsedDocument:
+    """解析目录里的一个文件；调用方负责先做排除与大小判断。
+
+    `configs` 是集合名 → `CollectionConfig` 的表。集合名先取 front matter
+    的 `collection`，再取一级目录名；都没有就用默认参数。传空表与不传等价。
+    """
     relative = path.relative_to(root).as_posix()
     raw = path.read_bytes()
     # 清洗统计要往流水线快照里带，所以这里得接住出参。
@@ -575,6 +679,19 @@ def parse_path(path: Path, root: Path, *, source_type: str = SOURCE_DIRECTORY) -
     if path.suffix.lower() in TEXT_SUFFIXES:
         meta, body = parse_front_matter(text)
         text = body
+
+    # 集合归属：front matter 显式指定优先，否则用一级目录名。
+    # 只在一级目录确实是一个已配置集合时才算数——否则任何一级目录都会
+    # 变成「集合」，等于把目录结构误读成索引策略。
+    from app.knowledge.collections import config_for
+
+    collection = (meta.get("collection") or "").strip() or None
+    if collection is None and configs:
+        head = relative.split("/", 1)[0]
+        if head in configs:
+            collection = head
+
+    collection_config = config_for(configs, collection)
 
     # 二进制/HTML 抽出的文本不参与头信息解析，避免误删正文。
     return build_document(
@@ -589,6 +706,9 @@ def parse_path(path: Path, root: Path, *, source_type: str = SOURCE_DIRECTORY) -
         meta=meta,
         acl_hint=relative,
         pre_stats=stats,
+        chunk_size=collection_config.chunk_size,
+        parent_size=collection_config.effective_parent_size,
+        collection=collection,
     )
 
 
@@ -644,8 +764,16 @@ def build_index(knowledge_dir: str | None = None) -> tuple[list[dict], IngestRep
     return records, report
 
 
-def scan_directory(root: Path, report: IngestReport | None = None) -> list[ParsedDocument]:
-    """扫描目录，返回可入库的文档；被跳过的原因写进 report。"""
+def scan_directory(
+    root: Path,
+    report: IngestReport | None = None,
+    configs: dict[str, Any] | None = None,
+) -> list[ParsedDocument]:
+    """扫描目录，返回可入库的文档；被跳过的原因写进 report。
+
+    `configs` 原样透传给 `parse_path`：集合参数必须在**扫描时**就确定，
+    否则同一批文件会按同一套参数切完再谈归属，集合就失去意义。
+    """
     report = report if report is not None else IngestReport()
     documents: list[ParsedDocument] = []
 
@@ -668,7 +796,7 @@ def scan_directory(root: Path, report: IngestReport | None = None) -> list[Parse
             continue
 
         try:
-            documents.append(parse_path(path, root))
+            documents.append(parse_path(path, root, configs=configs))
         except KnowledgeIngestError as exc:
             report.skipped.append(f"{relative}:{exc}")
         except Exception as exc:  # 解析异常不能中断整批入库

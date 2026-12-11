@@ -168,7 +168,13 @@ async def test_extraction_writes_unconfirmed_candidate(monkeypatch):
         answer="好的 alex。",
     )
 
-    assert stats == {"candidates": 1, "created": 1, "refreshed": 0, "skipped": 0}
+    assert stats == {
+        "candidates": 1,
+        "created": 1,
+        "refreshed": 0,
+        "skipped": 0,
+        "dropped_runtime": 0,
+    }
 
     async with async_session_factory() as session:
         row = await session.scalar(select(Memory).where(Memory.user_id == USER))
@@ -369,3 +375,209 @@ async def test_candidate_below_floor_never_reaches_prompt():
         title="随机猜测", content="大概是做运维的", confidence=0.4, confirmed=False
     )
     assert await _prompt_titles() == []
+
+
+# ---------------------------------------------------------------- 系统报错隔离
+
+
+def test_normalize_failures_keeps_only_structural_fields():
+    out = memory_extract.normalize_failures(
+        [
+            {"tool_name": "query_station", "success": False, "text": "MCP 服务不可达", "error_code": "MCP_UNAVAILABLE"},
+            {"success": False},
+            "not-a-dict",
+        ]
+    )
+    assert len(out) == 1
+    assert out[0]["tool"] == "query_station"
+    assert out[0]["error_code"] == "MCP_UNAVAILABLE"
+
+
+def test_restates_failure_matches_verbatim():
+    failures = [{"tool": "x", "error_code": "MCP_UNAVAILABLE", "message": "MCP 服务不可达：ConnectError"}]
+    assert memory_extract.restates_failure("站点接口 MCP 服务不可达：ConnectError", failures)
+
+
+def test_restates_failure_matches_paraphrase():
+    failures = [
+        {"tool": "x", "error_code": "", "message": "连接调压站台账接口超时，未能获取当前压力数据"}
+    ]
+    # 换了说法但字面高度重合，仍应判为复述
+    assert memory_extract.restates_failure(
+        "调压站台账接口超时，未能获取压力数据", failures
+    )
+
+
+def test_restates_failure_keeps_real_preference():
+    """真实偏好不能被误删，这是阈值保守的理由。"""
+    failures = [{"tool": "x", "error_code": "MCP_UNAVAILABLE", "message": "MCP 服务不可达：ConnectError"}]
+    assert not memory_extract.restates_failure("希望回答先给结论，再给依据", failures)
+
+
+def test_restates_failure_ignores_short_error_text():
+    """「超时」两个字不该成为过滤器，否则任何话都可能被误伤。"""
+    failures = [{"tool": "x", "error_code": "", "message": "超时"}]
+    assert not memory_extract.restates_failure("这台设备连接一直超时", failures)
+
+
+async def test_runtime_error_candidate_is_dropped(monkeypatch):
+    """模型把工具报错写进 fact 时，规则闸要拦下，且不影响同一轮的真实偏好。"""
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_extract_enabled", True)
+    _fake_reply(
+        _payload(
+            _item(type_="fact", title="台账接口", content="MCP 服务不可达：ConnectError"),
+            _item(type_="preference", title="回答风格", content="回答先给结论"),
+        )
+    )
+
+    stats = await memory_extract.run_extraction(
+        tenant_id=TENANT,
+        user_id=USER,
+        thread_id="thread-err",
+        user_message="以后回答先给结论。另外查一下 3 号调压箱的压力",
+        answer="查询失败：MCP 服务不可达：ConnectError。",
+        tool_failures=[
+            {
+                "tool": "query_station",
+                "error_code": "MCP_UNAVAILABLE",
+                "message": "MCP 服务不可达：ConnectError",
+            }
+        ],
+    )
+
+    assert stats["dropped_runtime"] == 1
+    assert stats["candidates"] == 1
+
+    async with async_session_factory() as session:
+        rows = (await session.scalars(select(Memory).where(Memory.user_id == USER))).all()
+    titles = {row.title for row in rows}
+    assert "回答风格" in titles
+    assert "台账接口" not in titles
+
+
+async def test_prompt_carries_runtime_errors(monkeypatch):
+    """结构化字段要真的送到模型面前，否则只剩一道规则闸。"""
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_extract_enabled", True)
+    calls = _fake_reply(_payload())
+
+    await memory_extract.run_extraction(
+        tenant_id=TENANT,
+        user_id=USER,
+        thread_id="thread-err2",
+        user_message="查一下 3 号调压箱的压力",
+        answer="查询失败。",
+        tool_failures=[{"tool": "q", "error_code": "MCP_TIMEOUT", "message": "响应超时"}],
+    )
+
+    assert calls
+    payload = json.loads(calls[0][1])
+    assert payload["runtime_errors"][0]["error_code"] == "MCP_TIMEOUT"
+
+
+# ---------------------------------------------------------------- 证据留痕
+
+
+def test_merge_evidence_dedupes_and_keeps_latest():
+    existing = [{"thread_id": "t1", "user": "叫我 alex"}]
+    incoming = [
+        {"thread_id": "t1", "user": "叫我 alex"},  # 同一条消息重复抽取
+        {"thread_id": "t2", "user": "别用您"},
+        {"thread_id": "t3", "user": "称呼用 alex"},
+        {"thread_id": "t4", "user": "第三种的再说一次"},
+    ]
+
+    merged = memory_service.merge_evidence(existing, incoming)
+
+    assert len(merged) == memory_service.MAX_EVIDENCE
+    # 去重后保留的是最近三条，最早的 t1 被挤出
+    assert [item["thread_id"] for item in merged] == ["t2", "t3", "t4"]
+
+
+def test_merge_evidence_truncates_long_turns():
+    merged = memory_service.merge_evidence(
+        [],
+        [{"thread_id": "t", "user": "长" * 2000, "assistant": "答" * 2000}],
+    )
+
+    assert len(merged[0]["user"]) == memory_service._MAX_EVIDENCE_USER
+    assert len(merged[0]["assistant"]) == memory_service._MAX_EVIDENCE_ASSISTANT
+
+
+async def test_extraction_records_original_words_as_evidence(monkeypatch):
+    """证据必须是用户原话，不能是模型改写后的句子。"""
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_extract_enabled", True)
+    _fake_reply(_payload(_item(content="希望被称呼为 alex")))
+
+    await memory_extract.run_extraction(
+        tenant_id=TENANT,
+        user_id=USER,
+        thread_id="thread-ev",
+        user_message="以后叫我 alex，别用「您」",
+        answer="好的 alex。",
+    )
+
+    async with async_session_factory() as session:
+        row = await session.scalar(select(Memory).where(Memory.user_id == USER))
+
+    assert row is not None
+    assert row.evidence_json
+    evidence = row.evidence_json[0]
+    assert evidence["user"] == "以后叫我 alex，别用「您」"
+    assert evidence["thread_id"] == "thread-ev"
+    assert evidence["at"]
+
+
+async def test_refresh_appends_evidence_instead_of_replacing():
+    """同一事实再被说起一次，两条证据都要在——那说明它被反复确认过。"""
+    async with async_session_factory() as session:
+        with tenant_scope(TENANT):
+            async with session.begin():
+                row, _ = await memory_service.create_memory(
+                    session,
+                    user_id=USER,
+                    memory_type=MemoryType.PREFERENCE,
+                    title="称呼",
+                    content="叫我 alex",
+                    source="auto_extract",
+                    is_user_confirmed=False,
+                    evidence=[{"thread_id": "t1", "user": "叫我 alex"}],
+                )
+                row_id = row.id
+
+            async with session.begin():
+                await memory_service.create_memory(
+                    session,
+                    user_id=USER,
+                    memory_type=MemoryType.PREFERENCE,
+                    title="称呼",
+                    content="叫我 alex 就行",
+                    source="auto_extract",
+                    is_user_confirmed=False,
+                    evidence=[{"thread_id": "t2", "user": "说了叫我 alex 就行"}],
+                )
+
+    async with async_session_factory() as session:
+        with tenant_scope(TENANT):
+            row = await session.get(Memory, row_id)
+
+    assert [item["thread_id"] for item in row.evidence_json] == ["t1", "t2"]
+
+
+async def test_user_written_memory_has_empty_evidence():
+    """用户自己录的记忆没有「原话」这回事，不该伪造一条。"""
+    async with async_session_factory() as session:
+        with tenant_scope(TENANT):
+            async with session.begin():
+                row, _ = await memory_service.create_memory(
+                    session,
+                    user_id=USER,
+                    memory_type=MemoryType.FACT,
+                    title="常用仓库",
+                    content="主仓在 git.example.com/pap",
+                    source="user",
+                )
+
+    assert row.evidence_json == []

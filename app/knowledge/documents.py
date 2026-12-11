@@ -33,6 +33,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.knowledge import profile as profile_service
 from app.knowledge import store
 from app.knowledge.ingest import (
     SOURCE_DIRECTORY,
@@ -241,6 +242,7 @@ async def upsert_document(
         row.updated_at = now
         row.deleted_at = None
         row.created_by = row.created_by or actor or "api"
+        row.collection = document.collection
         row.metadata_json = {
             "document_id": document.logical_id,
             "acl": document.acl,
@@ -250,6 +252,19 @@ async def upsert_document(
             # 它记的是「这份切片是怎么来的」，切片变了旧快照就该作废。
             "pipeline": document.pipeline,
         }
+
+        # 画像：一次模型调用，失败按无画像入库。
+        #
+        # 放在「确定要写」之后：unchanged 的文档不该为一张不会变的索引卡片
+        # 再付一次钱。代价是这次调用发生在调用方的事务里，批量重建会拉长
+        # 事务——所以给了开关，离线大批量可以 KNOWLEDGE_PROFILE_ENABLED=false。
+        if settings.knowledge_profile_enabled:
+            generated = await profile_service.generate_profile(
+                title=document.title,
+                body="\n".join(document.chunks),
+            )
+            if generated:
+                row.metadata_json["profile"] = generated
 
         if existing is None:
             session.add(row)
@@ -271,6 +286,18 @@ async def upsert_document(
                     content=chunk,
                     token_count=None,
                     vector_id=None,
+                    parent_index=(
+                        document.parent_indexes[index]
+                        if index < len(document.parent_indexes)
+                        else None
+                    ),
+                    parent_content=(
+                        document.parents[document.parent_indexes[index]]
+                        if document.parents
+                        and index < len(document.parent_indexes)
+                        and document.parent_indexes[index] < len(document.parents)
+                        else None
+                    ),
                     metadata_json={
                         "chunk_id": f"{document.logical_id}-{index:04d}",
                         "document_id": document.logical_id,
@@ -660,8 +687,20 @@ def find_source_path(tenant_id: str, row: DocumentRow) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def parse_for_reindex(tenant_id: str, row: DocumentRow) -> ParsedDocument:
-    """从原文重新解析一份已存在的文档。"""
+def parse_for_reindex(
+    tenant_id: str,
+    row: DocumentRow,
+    configs: dict[str, Any] | None = None,
+) -> ParsedDocument:
+    """从原文重新解析一份已存在的文档。
+
+    `configs` 传该租户的集合参数；不传则回落默认。重建必须用**入库时同一套**
+    参数，否则「重建一次」会悄悄改变切片形态，而文档画像、引用定位、
+    评测基线都跟着变。
+    """
+    from app.knowledge.collections import config_for
+
+    collection_config = config_for(configs, getattr(row, "collection", None))
     path = find_source_path(tenant_id, row)
 
     if path is None:
@@ -688,4 +727,7 @@ def parse_for_reindex(tenant_id: str, row: DocumentRow) -> ParsedDocument:
         meta=meta,
         acl_hint=row.source_uri,
         pre_stats=stats,
+        chunk_size=collection_config.chunk_size,
+        parent_size=collection_config.effective_parent_size,
+        collection=getattr(row, "collection", None),
     )

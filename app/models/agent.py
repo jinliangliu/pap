@@ -141,6 +141,17 @@ class Agent(TenantScoped, Base):
 
     delegation_budget: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
+    # 班次：这个岗位按什么节奏上班、上班第一句说什么。
+    #
+    # 结构是 `{"cron": "...", "timezone_offset_hours": 8, "opening": "..."}`，
+    # 由 `digital_employee_service` 读取并落成 `schedules` 行；这里存一份是为了
+    # 「这个岗位的班次是什么」只有一个事实来源，不必反查 schedules 再拼。
+    #
+    # `opening` 是**岗位自己的开场白**，不是用户提问。它必须能被逐字复现：
+    # 每天说法不一样的巡检，结论没法横向比（`DIGITAL_EMPLOYEE.md` §5.1）。
+    # 空值表示这个 Agent 还没有班次，它只是一个能对话的角色。
+    shift_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
     status: Mapped[AgentStatus] = mapped_column(
         Enum(
             AgentStatus,

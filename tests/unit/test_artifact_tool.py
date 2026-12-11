@@ -46,7 +46,9 @@ async def _isolated(session, seeded_identity, tmp_path, monkeypatch):
         # 于是「写了几条」这类断言变成「前面一共写了几条」。
         await session.execute(
             delete(AuditLog).where(
-                AuditLog.event_type == AuditEventType.ARTIFACT_CREATED
+                AuditLog.event_type.in_(
+                    (AuditEventType.ARTIFACT_CREATED, AuditEventType.ARTIFACT_UPDATED)
+                )
             )
         )
         await session.commit()
@@ -104,6 +106,67 @@ def test_tool_is_actually_registered():
     from app.tools.dependencies import get_tool_gateway
 
     assert get_tool_gateway().has_tool("save_artifact")
+    assert get_tool_gateway().has_tool("edit_artifact")
+
+
+# ---------------------------------------------------------------- 编辑产物
+
+
+async def test_edit_artifact_rewrites_and_verifies():
+    """写后不能自证：handler 只交 id，verifier 另起会话回读才算数。"""
+    saved = await artifact_tools.save_artifact(
+        _ctx(), {"filename": "报告.md", "content": "旧内容\n"}
+    )
+    aid = saved.result["artifact_id"]
+    ctx = _ctx()
+
+    edited = await artifact_tools.edit_artifact(
+        ctx, {"artifact_id": aid, "content": "新内容\n"}
+    )
+    assert edited.success
+    assert edited.verified is False  # 不在 handler 里自证
+    assert edited.external_operation_id == aid
+
+    verified = await artifact_tools.verify_artifact_edited(
+        ctx, {"artifact_id": aid}
+    )
+    assert verified.verified is True
+    assert verified.verification["verified"] is True
+
+    store = get_object_store()
+    row = await _row(aid)
+    assert row is not None
+    assert (await store.read(row.object_key)).decode("utf-8") == "新内容\n"
+
+
+async def test_edit_artifact_refuses_other_conversation():
+    saved = await artifact_tools.save_artifact(
+        _ctx(), {"filename": "报告.md", "content": "旧内容\n"}
+    )
+    aid = saved.result["artifact_id"]
+
+    result = await artifact_tools.edit_artifact(
+        _ctx(conversation_id="conv-other"),
+        {"artifact_id": aid, "content": "偷改\n"},
+    )
+    assert result.error_code == "ARTIFACT_WRONG_CONVERSATION"
+    row = await _row(aid)
+    assert row is not None
+    assert (await get_object_store().read(row.object_key)).decode("utf-8") == "旧内容\n"
+
+
+async def test_edit_artifact_refuses_missing_id():
+    result = await artifact_tools.edit_artifact(
+        _ctx(), {"artifact_id": str(uuid.uuid4()), "content": "x"}
+    )
+    assert result.error_code == "ARTIFACT_NOT_FOUND"
+
+
+async def test_verify_reports_missing_ref():
+    """回读没有标识时不能默认通过，否则审批停在 EXECUTED 却没人核出结论。"""
+    verified = await artifact_tools.verify_artifact_edited(_ctx(), {})
+    assert verified.verified is False
+    assert verified.verification["reason"] == "no_ref"
 
 
 # ---------------------------------------------------------------- 成功路径

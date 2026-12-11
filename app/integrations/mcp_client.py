@@ -11,9 +11,18 @@
 2. 不对远端工具做「发现即暴露」，清单拉回来只用于与白名单比对；
 3. 令牌只出现在请求头，不写日志、不进审计、不进模型上下文。
 
-会话是短生命周期的：每次调用新建 Streamable HTTP 会话，用完即关。
+会话是短生命周期的：每次调用新建一个会话，用完即关。
 多 worker 下不共享连接，也就不会出现连接绑定在别的 event loop 上的问题。
 代价是每次多一次 initialize 往返（同机约几十毫秒），可以接受。
+
+支持两种传输：
+
+- **streamable_http**：远程 MCP Server，地址来自配置，Bearer 令牌走请求头；
+- **stdio**：本地进程内 MCP Server（文件系统、Git 等），按命令拉起子进程，
+  通过 stdin/stdout 通信。**没有网络、没有令牌**——凭据对 stdio 无意义，
+  传了也不放进环境变量，避免「看起来鉴权了、实际没有」的错觉。
+
+两种传输共用同一套错误分类与工具发现逻辑，调用方不需要知道自己连的是哪一种。
 """
 
 from __future__ import annotations
@@ -27,6 +36,7 @@ from typing import Any
 
 import httpx2
 from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError as SdkMcpError
 
@@ -107,6 +117,55 @@ class _StatusRecorder(httpx2.AsyncBaseTransport):
 
     async def aclose(self) -> None:
         await self._inner.aclose()
+
+
+def parse_stdio_target(target: str) -> tuple[str, tuple[str, ...]] | None:
+    """把 `stdio:<command> <args...>` 解析成 (命令, 参数元组)；非 stdio 返回 None。
+
+    `shlex.split` 而不是 `str.split`：路径里的空格、`/path/with spaces` 必须用引号
+    包起来才不拆错。命令来自服务端配置，不来自模型——与 URL 同一条规矩。
+
+    空命令在这里就拒，不要留到 `create_subprocess_exec` 时抛一个没有上下文的错。
+    """
+    if not target.startswith("stdio:"):
+        return None
+    import shlex
+    import sys
+
+    rest = target[len("stdio:") :].strip()
+    if not rest:
+        raise McpUnavailableError("stdio 目标缺少命令，格式：stdio:<command> [args...]。")
+
+    if sys.platform == "win32":
+        # shlex.split 在 Windows 上会吃掉路径里的反斜杠：
+        # `C:\Users\...\python.exe` 变成 `C://Users//...`，CreateProcess 直接
+        # FileNotFoundError。posix=False 又会把引号留在参数里。这里按 Windows
+        # 的命令行语义自己切：双引号内不拆，引号本身去掉，反斜杠原样保留。
+        parts: list[str] = []
+        current: list[str] = []
+        in_quotes = False
+        for char in rest:
+            if char == '"':
+                in_quotes = not in_quotes
+            elif char.isspace() and not in_quotes:
+                if current:
+                    parts.append("".join(current))
+                    current = []
+            else:
+                current.append(char)
+        if current:
+            parts.append("".join(current))
+        if in_quotes:
+            raise McpUnavailableError("stdio 命令的引号没有闭合。")
+    else:
+        try:
+            parts = shlex.split(rest)
+        except ValueError as exc:
+            raise McpUnavailableError(f"stdio 命令解析失败：{exc}") from exc
+
+    if not parts or not parts[0]:
+        raise McpUnavailableError("stdio 目标缺少命令。")
+    return parts[0], tuple(parts[1:])
 
 
 def _flatten(exc: BaseException) -> BaseException:
@@ -251,32 +310,70 @@ class McpToolClient:
         connect_timeout_seconds: float = 15.0,
         call_timeout_seconds: float = 60.0,
     ) -> None:
-        if not url.startswith(("http://", "https://")):
-            raise McpUnavailableError("MCP 地址必须是 http(s) URL。")
-
-        # token 为 None = 这个端点不鉴权（内网服务常见），连 Authorization
-        # 头都不发；空串仍按配置错误拦住——空串几乎总是「读到了一个空变量」，
-        # 放过去会变成 httpx 的 LocalProtocolError("Illegal header value
-        # b'Bearer '")，报出来是协议错误，与真正的原因差得远。
-        if token is not None:
-            token = token.strip()
-            if not token:
-                raise McpAuthError(
-                    "未提供 MCP 访问令牌：请为该租户配置令牌，或检查令牌是否为空。"
+        parsed = parse_stdio_target(url)
+        if parsed is not None:
+            self._command, self._args = parsed
+            self._url = ""
+            # stdio 没有网络端点，令牌无处安放。配了也不报错（连接器可能同时
+            # 服务过 HTTP 形态），但绝不传递——否则环境变量里凭空多出一个密钥。
+            self._token = None
+        else:
+            if not url.startswith(("http://", "https://")):
+                raise McpUnavailableError(
+                    "MCP 地址必须是 http(s) URL，或 stdio:<command> [args...]。"
                 )
+            self._command = ""
+            self._args = ()
+            self._url = url
+            # token 为 None = 这个端点不鉴权（内网服务常见），连 Authorization
+            # 头都不发；空串仍按配置错误拦住——空串几乎总是「读到了一个空变量」，
+            # 放过去会变成 httpx 的 LocalProtocolError("Illegal header value
+            # b'Bearer '")，报出来是协议错误，与真正的原因差得远。
+            if token is not None:
+                token = token.strip()
+                if not token:
+                    raise McpAuthError(
+                        "未提供 MCP 访问令牌：请为该租户配置令牌，或检查令牌是否为空。"
+                    )
+            self._token = token
 
-        self._url = url
-        self._token = token
         self._connect_timeout = connect_timeout_seconds
         self._call_timeout = call_timeout_seconds
         # 最近一次 HTTP 响应的状态码，由 _StatusRecorder 在传输层写入。
-        # 只用于错误分类，不参与任何业务判断。
+        # 只用于错误分类，不参与任何业务判断。stdio 下恒为 None。
         self._last_status: int | None = None
+
+    @property
+    def transport(self) -> str:
+        """给排障与测试用：当前客户端走哪条传输。"""
+        return "stdio" if self._command else "http"
 
     # ---------------- 会话 ----------------
 
     @asynccontextmanager
     async def _session(self) -> AsyncIterator[ClientSession]:
+        try:
+            if self._command:
+                async with self._stdio_session() as session:
+                    yield session
+            else:
+                async with self._http_session() as session:
+                    yield session
+        except Exception as exc:  # noqa: BLE001 - 统一在下面分类
+            raise self._classify(exc) from exc
+
+    @asynccontextmanager
+    async def _stdio_session(self) -> AsyncIterator[ClientSession]:
+        """拉起本地 MCP 进程。命令是服务端配置，不来自模型；不注入任何凭据。"""
+        params = StdioServerParameters(command=self._command, args=list(self._args))
+        async with stdio_client(params) as streams:
+            read_stream, write_stream = streams
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                yield session
+
+    @asynccontextmanager
+    async def _http_session(self) -> AsyncIterator[ClientSession]:
         timeout = httpx2.Timeout(
             None,
             connect=self._connect_timeout,
@@ -305,11 +402,11 @@ class McpToolClient:
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     yield session
-        except Exception as exc:  # noqa: BLE001 - 统一在下面分类
+        except Exception:  # noqa: BLE001 - 分类统一在 _session 里做
             # 先落状态码再分类：SDK 已经把非 2xx 的响应丢掉了，
             # 这是唯一还能拿到「到底是 401 还是 502」的地方。
             self._last_status = recorder.last_status
-            raise self._classify(exc) from exc
+            raise
         finally:
             # 关闭动作自己出错时不能盖掉上面刚分类好的异常——
             # 那会把「令牌无效」变成一句「aclose 失败」，等于换了个假线索。
@@ -326,6 +423,14 @@ class McpToolClient:
 
         if isinstance(root, McpError):
             return root
+
+        # stdio 启动失败要能一眼看出是「本地命令起不来」，不能混成
+        # 「服务不可达」——后者会让人去查网络与隧道，而这里根本没有网络。
+        if self._command and isinstance(root, (OSError, FileNotFoundError)):
+            return McpUnavailableError(
+                f"本地 MCP 进程启动失败（{self._command}）：{root}。"
+                "请检查命令是否存在、是否可执行、参数里的路径是否正确。"
+            )
 
         # 服务端把业务/鉴权失败放在 JSON-RPC 错误里（HTTP 可能是 200 也可能是 401）。
         # 必须按远端错误码判断，而不是只看 HTTP 状态：新部署的严格鉴权前筛会把

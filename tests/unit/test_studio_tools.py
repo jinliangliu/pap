@@ -88,11 +88,15 @@ async def test_studio_is_created_with_only_studio_tools():
     assert row.name == agent_service.STUDIO_AGENT_NAME
     assert row.status == AgentStatus.ACTIVE
     assert row.can_write is True
-    # 只放行管理工具，外加明确列入 STUDIO_EXTRA_TOOLS 的读取类能力：
-    # 放行再多就等于给了一个「不经过审批的写入口」。
+    # 只放行管理工具，外加明确列入的读取类能力与 ACP 委托。
+    # 前两类的理由都是「不经过审批的写入口」——放行再多就等于开了一个；
+    # ACP 的两个工具是写、但走审批卡 + 基线取证，所以单独列一份名单，
+    # 不混进只读清单。
     assert row.allowed_tools
     assert all(
-        name.startswith("studio_") or name in agent_service.STUDIO_EXTRA_TOOLS
+        name.startswith("studio_")
+        or name in agent_service.STUDIO_EXTRA_TOOLS
+        or name in agent_service.STUDIO_ACP_TOOLS
         for name in row.allowed_tools
     )
 
@@ -963,3 +967,41 @@ async def test_empty_workflow_list_reads_like_something_a_person_says(monkeypatc
     assert "还没有任何编排流程" in result.message
     assert "studio_" not in result.message
     assert "mode=" not in result.message
+
+
+# ---------------- ACP 委托 ----------------
+
+
+async def test_acp_tools_join_studio_scope_when_enabled(monkeypatch):
+    """开了 ACP，构建助手才拿到委托入口；工具是 write，但走审批与基线取证。"""
+    from app.core.config import settings
+    from app.tools.dependencies import reset_tool_gateway
+
+    monkeypatch.setattr(settings, "acp_enabled", True)
+    monkeypatch.setattr(settings, "acp_agent_command", "codex-acp")
+    reset_tool_gateway()
+    try:
+        names = await agent_service._studio_tool_names()
+    finally:
+        reset_tool_gateway()
+
+    assert "acp_submit_task" in names
+    assert "acp_task_status" in names
+    # 写工具不能混进只读清单，否则那条按名字守门的断言形同虚设。
+    assert "acp_submit_task" not in agent_service.STUDIO_BUSINESS_READ_TOOLS
+
+
+async def test_acp_tools_absent_from_studio_scope_when_disabled(monkeypatch):
+    """没启用 ACP 时工具根本没注册，清单里自然也没有。"""
+    from app.core.config import settings
+    from app.tools.dependencies import reset_tool_gateway
+
+    monkeypatch.setattr(settings, "acp_enabled", False)
+    reset_tool_gateway()
+    try:
+        names = await agent_service._studio_tool_names()
+    finally:
+        reset_tool_gateway()
+
+    assert "acp_submit_task" not in names
+    assert "acp_task_status" not in names

@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from app.db.session import async_session_factory
-from app.models.task import Schedule, TaskKind
+from app.models.task import Schedule, SchedulePurpose, TaskKind
 from app.models.tenant import Tenant, TenantStatus
 from app.tenancy.context import (
     TenantIsolationError,
@@ -174,6 +174,17 @@ async def _fire_one(schedule_id: uuid.UUID, tenant_id: str, fire_at: datetime) -
             if row.next_fire_at > fire_at:
                 return
 
+            # 岗位班次（`purpose=agent_turn`）在**入队时**就把岗位标识写进
+            # input_json。原因：`create_task` 只认 input_json 一个载荷，而
+            # `task_runner` 的 agent_turn 分支要拿它决定「唤醒谁」。
+            #
+            # 不改写老路径：`purpose=task` 时原样透传 `task_template_json`，
+            # 一个字节都不碰——`compute`/`delivery` 的既有语义不能被这里影响。
+            payload = dict(row.task_template_json or {})
+            if row.purpose == SchedulePurpose.AGENT_TURN:
+                payload["agent_name"] = row.agent_name or ""
+                payload["purpose"] = SchedulePurpose.AGENT_TURN.value
+
             task, created = await create_task(
                 session,
                 tenant_id=tenant_id,
@@ -181,7 +192,7 @@ async def _fire_one(schedule_id: uuid.UUID, tenant_id: str, fire_at: datetime) -
                 workspace_id=row.workspace_id,
                 kind=TaskKind.SCHEDULE,
                 idempotency_key=make_idempotency_key(schedule_id, fire_at),
-                input_json=row.task_template_json,
+                input_json=payload,
                 # 触发时快照授权；权限（scopes/roles）不快照，每次现取。
                 # 撤销会级联改写这份快照，所以已入队的任务也会被即时打断。
                 delivery_grant_json=row.delivery_grant_json,
@@ -205,7 +216,13 @@ async def _fire_one(schedule_id: uuid.UUID, tenant_id: str, fire_at: datetime) -
                     "event": "schedule_fired",
                     "schedule_id": str(schedule_id),
                     "task_id": str(task.id),
-                    "created": created,
+                    # **不要用 `created` 当键**：它是 LogRecord 的保留属性，
+                    # `logger.info(..., extra={"created": x})` 会抛
+                    # `KeyError: Attempt to overwrite 'created' in LogRecord`。
+                    # 抛在这里的后果不是少一条日志：它在 `session.begin()` 里，
+                    # 整个触发事务当场回滚——任务没入库、next_fire_at 没推进，
+                    # 而外层只看到「定时触发失败」。schedule 因此永远触发不了。
+                    "is_new": created,
                     "next_fire_at": next_at.isoformat(),
                 },
             )
@@ -277,14 +294,20 @@ async def fire_due_schedules(
     fired = 0
     for (schedule_id, tenant_id, _), result in zip(dues, results, strict=True):
         if isinstance(result, Exception):
+            # 原因必须进**正文**，不能只放 `extra`：日志格式里 extra 默认不打印，
+            # 于是线上只留下「定时触发失败」这一句，查不到是租户上下文错了还是
+            # 幂等键撞了。这条踩过：连刷十几轮全是同一行，没人知道该看哪里。
             logger.error(
-                "定时触发失败，本轮跳过；下轮会重试。",
+                "定时触发失败，本轮跳过；下轮会重试。schedule_id=%s tenant=%s error=%r",
+                schedule_id,
+                tenant_id,
+                result,
                 extra={
                     "event": "schedule_fire_failed",
                     "schedule_id": str(schedule_id),
                     "tenant_id": tenant_id,
-                    "error": str(result),
                 },
+                exc_info=result,
             )
         else:
             fired += 1

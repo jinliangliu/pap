@@ -747,6 +747,8 @@ async def apply_review(
             memory,
             title=review.proposed_title,
             content=review.proposed_content,
+            actor=actor_user_id,
+            reason="dream_correct",
         )
     elif review.action == MemoryReviewAction.MERGE:
         if review.merge_target_id is None:
@@ -760,12 +762,18 @@ async def apply_review(
                 target,
                 title=review.proposed_title,
                 content=review.proposed_content,
+                actor=actor_user_id,
+                reason="dream_merge_target",
             )
-        await memory_service.supersede(session, memory, target)
+        await memory_service.supersede(
+            session, memory, target, actor=actor_user_id, reason="dream_merge"
+        )
     elif review.action == MemoryReviewAction.RETIRE:
-        memory.status = MemoryStatus.SUPERSEDED
-        memory.updated_at = _now()
-        await session.flush()
+        # 走统一的 supersede，而不是在这里直接改 status：
+        # 直接改会绕过变更日志，退掉的记忆就查不出「什么时候没的」。
+        await memory_service.supersede(
+            session, memory, None, actor=actor_user_id, reason="dream_retire"
+        )
     else:  # keep 不应落成 pending 建议
         raise ReviewConflict("该建议没有可执行的动作。")
 

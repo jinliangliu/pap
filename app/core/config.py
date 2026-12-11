@@ -155,6 +155,32 @@ class Settings(BaseSettings):
     # 原样塞进上下文既贵又会挤掉真正的指令。
     mcp_max_result_chars: int = 12000
 
+    # ---------------- ACP（编程智能体） ----------------
+    # 关着的时候不产生任何子进程。这是默认值：ACP 会拉起一个能改文件的
+    # CLI，开启属于部署决策，不该因为「代码里有」就自动生效。
+    acp_enabled: bool = False
+    # 启动 ACP agent 的命令行，例如 `codex acp` 或
+    # `npx -y @zed-industries/claude-code-acp`。留空 = 未配置。
+    acp_agent_command: str = ""
+    # 一次编程任务的上限。它远比工具超时（30s）长，所以只能走作业形状：
+    # 提交拿 id，再查状态。
+    acp_task_timeout_seconds: float = 900.0
+    # 工作区根目录。每个作业在其下开独立子目录，防止两个任务互相覆盖。
+    acp_workspace_root: str = "./data/acp"
+    # 单个进程内同时跑几个作业。编程任务吃 CPU 与磁盘，开太多会互相拖慢。
+    acp_max_concurrent_jobs: int = 2
+    # 会话权限档位。**这是安全边界，不是偏好。**
+    # codex-acp 的 `session/new` 默认给 `agent`（Auto review），该档位下写工作区
+    # 之外的文件是允许的——2026-12-11 实测 `echo > /root/x` 直接落盘。
+    # `workspace-write` 才把可写范围收到 cwd；设不上会在建会话后立刻失败。
+    acp_session_mode: str = "workspace-write"
+    # 以哪个系统用户身份跑 ACP 子进程。留空 = 与主进程同用户（root）。
+    #
+    # 空值在生产上是有风险的：codex 有 shell 能力，同用户意味着它能 `cat`
+    # 服务进程可读的一切，包括 `.env`（数据库连接串、其他 API Key）。
+    # 配成专用低权用户后，它读不到 root:600 的文件。
+    acp_run_as_user: str = ""
+
     # ---------------- 身份 ----------------
     # dev     : 允许用 X-Authenticated-Subject 直接指定主体，仅限本地开发
     # gateway : 只信任可信身份网关注入的头，生产必须使用该模式
@@ -243,6 +269,11 @@ class Settings(BaseSettings):
     # 归纳失败（超时、未配模型、一个引用都没标）自动回落到摘录，不会变成空答复。
     knowledge_summary_enabled: bool = True
     knowledge_summary_timeout_seconds: float = 20.0
+    # 文档画像：入库时一次模型调用，产出 gist/topics/doc_type/typical_question。
+    # 关掉它（False）就完全不发这次调用，入库只做切片与索引——离线批量重建
+    # 可以临时关掉，避免几十篇文档把入库事务拖成分钟级。
+    knowledge_profile_enabled: bool = True
+    knowledge_profile_timeout_seconds: float = 20.0
     # 字段加权：把标题 / section 的分词重复若干次并入 BM25 索引。
     # 原先只索引正文，标题里的词（尤其无标题文档的唯一语义标签）完全不参与召回；
     # 这不等价于向量检索，只是把已有的结构化元数据用起来。0 = 回到只索引正文。
@@ -329,6 +360,17 @@ class Settings(BaseSettings):
         ge=1,
         le=8,
         validation_alias=AliasChoices("AGENT_MAX_TOOL_STEPS"),
+    )
+
+    # 岗位班次（数字员工 P0）的总开关。关掉时 `purpose=agent_turn` 的调度
+    # 一律不执行、任务落 FAILED(AGENT_UNAVAILABLE)，老路径（document/code
+    # 定时）完全不受影响——这是规划 §5.5 要求的可回退。
+    #
+    # 默认 False：这条路径会以**岗位所有者的身份**无人值守地跑模型并产生费用，
+    # 上线即开会让人在没读过任何配置的情况下悄悄开始烧钱。
+    agent_turn_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("AGENT_TURN_ENABLED"),
     )
 
     # 单次对话请求的**总时限**（秒），从进入图到出结果。

@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import make_transient
 
 from app.api.dependencies import require_platform_admin
 from app.api.routes.admin import _audit
@@ -40,6 +41,7 @@ from app.schemas.custom_tool import (
     ParseUrlResponse,
     ToolParamIn,
 )
+from app.services import connector_service
 from app.services.custom_tool_service import (
     ensure_name_available,
     export_tools,
@@ -175,6 +177,17 @@ async def create_custom_tool(
                 if exists is not None:
                     raise HTTPException(status_code=409, detail="同名工具已存在。")
 
+                connector = None
+                if payload.connector_id is not None:
+                    connector = await connector_service.get_connector(
+                        session, payload.connector_id
+                    )
+                    if connector is None:
+                        raise HTTPException(status_code=400, detail="连接器不存在。")
+                    # 注册在事务外做，ORM 对象离开 session 后属性会过期；
+                    # 这里只需要 id/name/base_url/enabled 四个字段做快照。
+                    make_transient(connector)
+
                 row = CustomTool(
                     name=payload.name,
                     display_name=payload.display_name,
@@ -186,6 +199,7 @@ async def create_custom_tool(
                     params=[entry.model_dump() for entry in payload.params],
                     headers=payload.headers,
                     enabled=payload.enabled,
+                    connector_id=connector.id if connector else None,
                     created_by=identity.subject,
                 )
                 session.add(row)
@@ -206,7 +220,7 @@ async def create_custom_tool(
                     },
                 )
 
-    registered = register_row(gateway, row)
+    registered = register_row(gateway, row, connector=connector)
     if not registered:
         logger.error(
             "自定义工具已保存但注册失败。",
@@ -249,6 +263,7 @@ async def update_custom_tool(
                     ),
                     headers=data.get("headers", row.headers or {}),
                     enabled=data.get("enabled", row.enabled),
+                    connector_id=data.get("connector_id", row.connector_id),
                 )
 
                 try:
@@ -265,6 +280,15 @@ async def update_custom_tool(
                 row.params = [entry.model_dump() for entry in merged.params]
                 row.headers = merged.headers
                 row.enabled = merged.enabled
+                connector = None
+                if merged.connector_id is not None:
+                    connector = await connector_service.get_connector(
+                        session, merged.connector_id
+                    )
+                    if connector is None:
+                        raise HTTPException(status_code=400, detail="连接器不存在。")
+                    make_transient(connector)
+                row.connector_id = connector.id if connector else None
                 row.updated_at = datetime.now(UTC)
 
                 await session.flush()
@@ -285,7 +309,7 @@ async def update_custom_tool(
                 )
 
     if row.enabled:
-        register_row(gateway, row)
+        register_row(gateway, row, connector=connector)
     else:
         # 停用要真的从注册表摘掉，否则模型还能看到并调用它。
         unregister_row(gateway, row.name)

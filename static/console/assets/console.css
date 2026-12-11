@@ -4533,6 +4533,43 @@ body.lb-open { overflow: hidden; }
 .agent-card.off .agent-desc,
 .agent-card.off .agent-bound { opacity: .7; }
 
+/* 班次行：只在配了班次时出现。
+   cron 用等宽字体——`0 8 * * *` 这种串在比例字体里各字段会错位，
+   而「8 是小时还是日」正是人扫一眼想确认的东西。 */
+.agent-shift {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.agent-shift code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* 弹窗里的班次区：与上面那段边界表单之间要有明确分隔，
+   否则「班次」读起来像「允许写操作」的补充说明。 */
+.agent-shift-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.agent-shift-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
 /* 勾选清单：工具可能几十个，必须限高滚动，否则弹窗会被撑到屏幕外。 */
 .pick-list {
   max-height: 190px;

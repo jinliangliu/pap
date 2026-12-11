@@ -6247,6 +6247,16 @@
       '<dl class="kv" id="kb-meta" style="margin-top:14px"></dl>' +
       "</div>" +
       '<div class="card">' +
+      cardHead("集合配置", "layers", '<span class="chip" id="kb-col-summary">—</span>') +
+      /* 参数按库分开的理由要写在页面上：否则管理员看到「标准 800 / 工单 200」
+         会以为是个可以统一的值，改一次全库跟着变。 */
+      '<p class="hint">按库设置切片参数。标准条文 800 字左右刚好是一条完整条款，' +
+      '工单 200 字就有完整语义，操作手册要留父块才不断章。' +
+      '改参数<b>不会</b>自动重切已入库的文档，需要另外触发重建。</p>' +
+      '<div id="kb-collections"><div class="skeleton" style="width:50%"></div></div>' +
+      '<div id="kb-col-form"></div>' +
+      "</div>" +
+      '<div class="card">' +
       cardHead("文档", "file", '<div class="card-ops">' +
         '<span class="chip" id="kb-count">—</span>' +
         '<button class="icon-btn" type="button" id="kb-search-toggle" title="筛选文档" aria-label="筛选文档">' +
@@ -6364,6 +6374,157 @@
     root.querySelector("#kb-filter-clear").addEventListener("click", function () {
       setQuery("");
       filterInput.focus();
+    });
+
+    /* ---- 集合配置 ----
+     参数按库分开是索引质量的开关，不是展示项：标准、工单、手册各用一套
+     粒度才准。页面只做两件事——看清每个库现在怎么切、改完如实说
+     「还有多少篇是旧切法」。重切不在这里触发：那是一次全量重建，
+     点一下按钮就跑掉几十秒磁盘，不该藏在配置卡里。 */
+
+    var colBox = root.querySelector("#kb-collections");
+    var colForm = root.querySelector("#kb-col-form");
+    var colState = { items: [], unassigned: 0 };
+
+    function colRow(item) {
+      var parent = item.parent_enabled === false
+        ? '<span class="muted">关闭</span>'
+        : '<span class="mono">' + esc(String(item.parent_chunk_size)) + "</span>";
+      return "<tr>" +
+        '<td><b>' + esc(item.name) + "</b>" +
+        (item.description ? '<div class="muted sm">' + esc(item.description) + "</div>" : "") +
+        "</td>" +
+        '<td class="mono">' + esc(String(item.chunk_size)) + "</td>" +
+        "<td>" + parent + "</td>" +
+        '<td class="mono">' + esc(String(item.chunk_overlap)) + "</td>" +
+        '<td class="mono">' + esc(String(item.document_count)) + "</td>" +
+        '<td class="right"><button class="linkish" type="button" data-col-edit="' +
+        esc(item.name) + '">编辑</button></td>' +
+        "</tr>";
+    }
+
+    function renderCollections() {
+      var items = colState.items;
+      root.querySelector("#kb-col-summary").textContent = items.length
+        ? items.length + " 个库"
+        : "未配置";
+
+      if (!items.length) {
+        colBox.innerHTML = '<div class="empty sm">还没有集合。未配置时所有文档' +
+          "按默认参数入库，要按语料分开调参就在这里新建一个。</div>";
+      } else {
+        colBox.innerHTML = '<table class="tbl"><thead><tr>' +
+          "<th>集合</th><th>子块</th><th>父块</th><th>重叠</th><th>文档</th><th></th>" +
+          "</tr></thead><tbody>" + items.map(colRow).join("") + "</tbody></table>";
+      }
+
+      // 未归属的必须单独报：否则「库里 40 篇、这里只数出 30 篇」没人解释。
+      var note = colState.unassigned
+        ? '<p class="hint">另有 ' + esc(String(colState.unassigned)) +
+          " 篇文档未归属任何集合，使用默认参数。</p>"
+        : "";
+      var action = state.canWrite
+        ? '<div class="toolbar" style="margin-top:10px"><button class="btn" type="button" ' +
+          'id="kb-col-new">' + ico("plus") + "新建集合</button></div>"
+        : "";
+      colBox.insertAdjacentHTML("beforeend", note + action);
+
+      var newBtn = root.querySelector("#kb-col-new");
+      if (newBtn) {
+        newBtn.addEventListener("click", function () { openCollectionForm(""); });
+      }
+    }
+
+    async function loadCollections() {
+      try {
+        var data = await api("/api/v1/knowledge/collections");
+        colState.items = data.items || [];
+        colState.unassigned = data.unassigned_documents || 0;
+        renderCollections();
+      } catch (e) {
+        colBox.innerHTML = '<div class="banner err">读取集合失败：' + esc(errText(e)) + "</div>";
+      }
+    }
+
+    function openCollectionForm(name) {
+      var current = null;
+      for (var i = 0; i < colState.items.length; i += 1) {
+        if (colState.items[i].name === name) { current = colState.items[i]; break; }
+      }
+      var isNew = !current;
+
+      if (!state.canWrite) {
+        toast("需要 knowledge:write 权限", "err");
+        return;
+      }
+
+      // 父块关闭时仍把尺寸留在输入框里：取消勾选再勾回来，人不该重填一遍。
+      var parentSize = current ? current.parent_chunk_size : 2048;
+
+      colForm.innerHTML =
+        '<div class="card" style="margin-top:12px">' +
+        '<div class="card-head"><b>' + (isNew ? "新建集合" : "编辑 " + esc(current.name)) +
+        "</b></div>" +
+        '<div class="grid-2">' +
+        '<label class="field"><span>集合名（建后不可改）</span>' +
+        '<input type="text" id="kb-col-name" maxlength="64" value="' +
+        esc(current ? current.name : "") + '"' + (isNew ? "" : " disabled") + "></label>" +
+        '<label class="field"><span>说明（可空）</span>' +
+        '<input type="text" id="kb-col-desc" maxlength="500" value="' +
+        esc(current ? current.description || "" : "") + '"></label>' +
+        '<label class="field"><span>子块字数（参与检索与引用定位）</span>' +
+        '<input type="number" id="kb-col-chunk" min="64" max="4000" value="' +
+        (current ? current.chunk_size : 512) + '"></label>' +
+        '<label class="field"><span>父块字数（命中后回给模型的上下文）</span>' +
+        '<input type="number" id="kb-col-parent" min="0" max="20000" value="' +
+        parentSize + '"></label>' +
+        '<label class="field"><span>重叠字数（不超过子块一半）</span>' +
+        '<input type="number" id="kb-col-overlap" min="0" max="2000" value="' +
+        (current ? current.chunk_overlap : 80) + '"></label>' +
+        '<label class="field" style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" id="kb-col-parent-on"' +
+        (current && current.parent_enabled === false ? "" : " checked") +
+        "><span>启用父块</span></label>" +
+        "</div>" +
+        '<div class="toolbar" style="margin-top:14px">' +
+        '<button class="btn primary" type="button" id="kb-col-save">保存</button>' +
+        '<button class="btn" type="button" id="kb-col-cancel">取消</button>' +
+        "</div></div>";
+
+      root.querySelector("#kb-col-cancel").addEventListener("click", function () {
+        colForm.innerHTML = "";
+      });
+      root.querySelector("#kb-col-save").addEventListener("click", async function () {
+        var target = root.querySelector("#kb-col-name").value.trim();
+        if (!target) {
+          toast("集合名不能为空", "err");
+          return;
+        }
+
+        var payload = {
+          description: root.querySelector("#kb-col-desc").value,
+          chunk_size: Number(root.querySelector("#kb-col-chunk").value),
+          parent_chunk_size: Number(root.querySelector("#kb-col-parent").value),
+          chunk_overlap: Number(root.querySelector("#kb-col-overlap").value),
+          parent_enabled: root.querySelector("#kb-col-parent-on").checked
+        };
+
+        try {
+          var res = await api(
+            "/api/v1/knowledge/collections/" + encodeURIComponent(target),
+            { method: "PUT", body: payload }
+          );
+          colForm.innerHTML = "";
+          toast(res.message || "已保存", "ok");
+          await loadCollections();
+        } catch (e) {
+          toast(errText(e), "err");
+        }
+      });
+    }
+
+    colBox.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-col-edit]");
+      if (btn) openCollectionForm(btn.getAttribute("data-col-edit"));
     });
 
     /* ---- 状态 ---- */
@@ -6762,6 +6923,7 @@
 
     await loadStatus();
     await loadDocs();
+    await loadCollections();
     await loadRecentQuery();
 
     if (!state.canWrite) {
@@ -11920,6 +12082,14 @@
       // 说明留三行，超出裁掉：卡片高度靠内容撑，但一屏里长短不一会很难扫。
       '<p class="agent-desc' + (item.description ? "" : " faint") + '">' +
       esc(item.description || "未填写职责说明") + "</p>" +
+      // 班次行只在配了的时候出现：没有班次就是一个能对话的角色，
+      // 铺一行「未排班」只会让真正排了班的那些不显眼。
+      (item.shift && item.shift.cron
+        ? '<div class="agent-shift"><span class="chip">班次</span><code>' +
+          esc(item.shift.cron) + "</code><span class=\"faint\">UTC" +
+          esc(String(item.shift.timezone_offset_hours === undefined ? 8 : item.shift.timezone_offset_hours)) +
+          "</span></div>"
+        : "") +
       '<div class="agent-bound"><span class="agent-bound-text">' +
       esc(agentBoundaryText(item)) + '</span><span class="agent-ver">v' +
       esc(String(item.revision)) + "</span></div>" +
@@ -12037,6 +12207,9 @@
     var unlimitedSkills = !editing || editing.allowed_skills === null ||
       editing.allowed_skills === undefined;
 
+    // 班次：null 表示这个 Agent 只是能对话的角色，不排班。
+    var shift = (editing && editing.shift) || null;
+
     var mask = document.createElement("div");
     mask.className = "modal-mask";
     mask.innerHTML =
@@ -12084,6 +12257,29 @@
       '<div class="field span2"><label class="switch"><input type="checkbox" id="ag-write"' +
       (editing && editing.can_write ? " checked" : "") + "> 允许写操作</label>" +
       '<span class="help">默认关闭。开启后写类工具才出现在目录里，仍然需要人工确认。</span></div>' +
+      "</div>" +
+      // 班次是「数字员工」与「能对话的角色」之间唯一的分界：没有它，岗位不会
+      // 自己开工。放在同一个弹窗里而不是另开一页，因为它是 Agent 的属性。
+      '<div class="agent-shift-block">' +
+      '<div class="agent-shift-head">' + ico("activity") + "班次</div>" +
+      '<div class="form-grid">' +
+      '<div class="field"><label>触发时间（cron）</label>' +
+      '<input type="text" id="ag-cron" maxlength="128" placeholder="0 8 * * *" value="' +
+      esc(shift ? shift.cron || "" : "") + '">' +
+      '<span class="help">标准 5 段：分 时 日 月 周。留空 = 不排班。写错会在保存时当场报错，不会等到触发时才失败。</span></div>' +
+      '<div class="field"><label>时区偏移（小时）</label>' +
+      '<input type="number" id="ag-tz" min="-12" max="14" step="1" value="' +
+      esc(String(shift ? shift.timezone_offset_hours : 8)) + '">' +
+      '<span class="help">相对 UTC。北京时间填 8。</span></div>' +
+      '<div class="field span2"><label>上班指令（每天第一句说什么）</label>' +
+      '<textarea id="ag-opening" rows="3" maxlength="2000" placeholder="现在是你 08:00 的巡检。按职责检查过去 8 小时的报警，只读。查到异常就给结论，没有异常就说没有。">' +
+      esc(shift ? shift.opening || "" : "") + "</textarea>" +
+      '<span class="help">这句是<b>岗位自己的开场白</b>，不是用户提问。必须逐字固定：' +
+      "每天说法不一样，结论就没法横向比。填了 cron 就必须填这句。</span></div>" +
+      "</div>" +
+      (!editing
+        ? '<span class="help">班次在创建后设置：先建出来，再填班次。</span>'
+        : "") +
       "</div></div>" +
       '<div class="modal-foot">' +
       '<button class="btn" type="button" data-agent-cancel>取消</button>' +
@@ -12127,7 +12323,40 @@
             method: "PATCH",
             body: payload
           });
-          toast("已保存");
+
+          // 班次单独一条请求：它是另一份事实（`agents.shift_json` + 一条调度行），
+          // 混进 PATCH 会让「改边界」和「改排班」共用一次失败，改错一个就都白改。
+          var cron = $("#ag-cron").value.trim();
+          var opening = $("#ag-opening").value.trim();
+          var tz = Number($("#ag-tz").value);
+          var prev = shift || {};
+
+          var changed = cron !== (prev.cron || "") ||
+            opening !== (prev.opening || "") ||
+            tz !== (prev.timezone_offset_hours === undefined ? 8 : prev.timezone_offset_hours);
+
+          if (changed) {
+            try {
+              var shiftResp = await api(
+                "/api/v1/agents/" + encodeURIComponent(editing.name) + "/shift",
+                {
+                  method: "PUT",
+                  body: { cron: cron, timezone_offset_hours: tz, opening: opening }
+                }
+              );
+              // 配好了但总开关关着：必须说出来。否则人以为明早八点会有结论，
+              // 而实际什么都不会发生——这种「以为配好了」比报错更难查。
+              if (shiftResp && shiftResp.cron && !shiftResp.turn_enabled) {
+                toast("班次已保存，但平台总开关关闭（AGENT_TURN_ENABLED=false），不会真的触发", "err");
+              } else {
+                toast(cron ? "已保存，班次已排上" : "已保存，班次已取消");
+              }
+            } catch (e) {
+              toast("边界已保存，但班次没存上：" + errText(e), "err");
+            }
+          } else {
+            toast("已保存");
+          }
         } else {
           payload.name = $("#ag-name").value.trim();
           await api("/api/v1/agents", { method: "POST", body: payload });

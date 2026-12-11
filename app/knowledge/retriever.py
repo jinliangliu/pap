@@ -278,12 +278,34 @@ class KnowledgeRetriever:
 
         documents: list[dict[str, Any]] = []
         citations: list[Citation] = []
+        # 同一个父块下的多个子块被同时召回时只留一条：
+        # 否则 top_k=4 里有三条是同两页内容，用户看到的是「重复强调」，
+        # 而真正相关的第四条被挤掉了。
+        seen_parents: set[tuple[str, int]] = set()
 
         for index, score in ranked:
             record = self._records[index]
             normalized = round(max(score, 0.0), 4)
 
-            documents.append({**record, "score": normalized})
+            parent_index = record.get("parent_index")
+            parent_text = record.get("parent_text")
+            parent_key: tuple[str, int] | None = None
+
+            if parent_text and isinstance(parent_index, int):
+                parent_key = (str(record.get("document_id", "")), parent_index)
+                if parent_key in seen_parents:
+                    continue
+                seen_parents.add(parent_key)
+
+            document = {**record, "score": normalized}
+            if parent_text and isinstance(parent_index, int):
+                # 检索依据仍是子块（BM25 与 token 索引都在子块上），
+                # 回给模型的是父块——定位靠子块，执行靠完整上下文。
+                document["text"] = parent_text
+                document["child_text"] = record.get("text", "")
+                document["child_chunk_id"] = str(record.get("chunk_id", ""))
+
+            documents.append(document)
             citations.append(
                 Citation(
                     document_id=str(record.get("document_id", "")),

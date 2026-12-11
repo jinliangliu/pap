@@ -16,6 +16,10 @@
    要改由人在页面上改。
 4. 任何异常都吞掉，只留一条 warning。记忆是加分项，不能变成对话的故障点。
 5. 关掉开关就完全不产生模型调用（连进程内判断都省了）。
+6. **系统运行错误不能变成用户事实**。工具报错、接口不可达这类内容是「这一轮
+   发生了什么」，不是「这个人是谁」。光靠提示词要求「不要记工具返回」不够——
+   模型会把「MCP 服务不可达」写进 fact。所以在解析之后还有一道**规则闸**：
+   候选内容与这一轮的错误文本高度重合就丢弃，不看模型怎么解释自己。
 
 与 `memory_service` 的分工：本模块只负责「问模型 + 解析」，写库规则在
 `memory_service.upsert_extracted`，方便单独测。
@@ -28,6 +32,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 
 from app.core.config import settings
 from app.db.session import async_session_factory
@@ -58,6 +63,12 @@ MAX_KNOWN_TITLES = 80
 
 EXTRACT_TIMEOUT_SECONDS = 45
 
+# 错误文本参与重合判定的最短长度。「超时」两个字太短，任何正常话都可能
+# 撞上；「MCP 服务不可达：ConnectError」这种才有判别力。
+_MIN_FAILURE_CHARS = 8
+# 字符二元组重合度超过这个值，认为候选在复述这次错误。
+_FAILURE_OVERLAP = 0.55
+
 
 EXTRACT_SYSTEM_PROMPT = """你负责从一轮对话里挑出「值得长期记住的用户信息」。
 
@@ -77,6 +88,9 @@ EXTRACT_SYSTEM_PROMPT = """你负责从一轮对话里挑出「值得长期记�
 - **起草过、还在等审批、被取消的改动都不算「已定」**：助手在回答里排了一版步骤、
   系统弹了确认卡，都不等于库里有了这张图。真有业务口径上的拍板（「关阀必须单独确认」），
   记那条口径，不要顺手把图也记下来；
+- **`runtime_errors` 里的系统错误**（工具调用失败、接口不可达、超时）：那是这一轮
+  发生了什么，不是用户的稳定信息。不要据此生成 fact，也不要把「某某系统坏了」
+  写成用户环境的一部分——下一次重试它就好了；
 - 「用户问了一个问题」「用户希望解决问题」这类没有信息量的概括；
 - 密钥、口令、令牌、任何凭据；
 - known_memory_titles 里已经有、且本轮没有新说法的条目。
@@ -240,11 +254,80 @@ def parse_candidates(raw: str) -> list[memory_service.AutoMemory]:
     return out
 
 
+def normalize_failures(raw: object) -> list[dict[str, str]]:
+    """把执行图给的失败观测收成固定形状。
+
+    只留 `tool` / `error_code` / `message` 三样：判定「候选是否在复述错误」
+    需要原文，判定「是哪一类失败」需要错误码，其余字段一概不要。
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+
+    failures: list[dict[str, str]] = []
+
+    for item in raw[:5]:
+        if not isinstance(item, dict):
+            continue
+
+        tool = str(item.get("tool") or item.get("tool_name") or "").strip()[:64]
+        code = str(item.get("error_code") or "").strip()[:64]
+        message = str(item.get("message") or "").strip()[:300]
+
+        if not code and not message:
+            continue
+
+        failures.append({"tool": tool, "error_code": code, "message": message})
+
+    return failures
+
+
+def _squash(text: str) -> str:
+    """去空白、转小写：同一句话的换行与大小写不该影响判定。"""
+    return re.sub(r"\s+", "", text or "").lower()
+
+
+def _bigrams(text: str) -> set[str]:
+    squashed = _squash(text)
+    if len(squashed) < 2:
+        return set()
+    return {squashed[index : index + 2] for index in range(len(squashed) - 1)}
+
+
+def restates_failure(content: str, failures: Sequence[dict[str, str]]) -> bool:
+    """候选内容是否在复述这一轮的系统错误。
+
+    两条判据取其一：错误原文被包含（词面复述），或字符二元组重合度够高
+    （换了说法但仍是同一段错误）。阈值刻意保守——宁可漏掉一条错误记忆，
+    也不能把用户真实说的偏好误删。
+    """
+    target = _squash(content)
+    if not target or not failures:
+        return False
+
+    target_grams = _bigrams(target)
+
+    for failure in failures:
+        for piece in (failure.get("message"), failure.get("error_code")):
+            text = _squash(piece or "")
+            if len(text) < _MIN_FAILURE_CHARS:
+                continue
+            if text in target:
+                return True
+            grams = _bigrams(text)
+            if target_grams and grams:
+                overlap = len(target_grams & grams) / len(target_grams | grams)
+                if overlap >= _FAILURE_OVERLAP:
+                    return True
+
+    return False
+
+
 async def extract_candidates(
     *,
     user_message: str,
     answer: str,
     known_titles: Sequence[str] = (),
+    runtime_failures: Sequence[dict[str, str]] = (),
 ) -> list[memory_service.AutoMemory]:
     """问一次模型，返回这一轮的候选记忆。"""
     payload = {
@@ -252,8 +335,36 @@ async def extract_candidates(
         "assistant_answer": (answer or "")[:MAX_ANSWER_CHARS],
         "known_memory_titles": list(known_titles)[:MAX_KNOWN_TITLES],
     }
+    if runtime_failures:
+        # 让模型知道哪些内容是系统噪音。这不是唯一的防线（解析后还有规则闸），
+        # 但能减少它把错误写进候选的概率，省掉一次规则丢弃。
+        payload["runtime_errors"] = [
+            {
+                "tool": item.get("tool", ""),
+                "error_code": item.get("error_code", ""),
+                "message": item.get("message", "")[:200],
+            }
+            for item in runtime_failures
+        ]
     raw = await _caller(EXTRACT_SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False))
     return parse_candidates(raw)
+
+
+def _turn_evidence(
+    thread_id: str | None, user_message: str, answer: str
+) -> dict[str, str]:
+    """把这一轮收成一条证据。
+
+    只留原话，不留模型输出：证据的用途是「人回去看当时怎么说的」，
+    把助手答案也存进去会让它看起来像双向确认过。
+    """
+    return {
+        "kind": "turn",
+        "thread_id": thread_id or "",
+        "user": (user_message or "").strip(),
+        "assistant": (answer or "").strip(),
+        "at": datetime.now(UTC).isoformat(),
+    }
 
 
 async def run_extraction(
@@ -263,6 +374,7 @@ async def run_extraction(
     thread_id: str | None,
     user_message: str,
     answer: str,
+    tool_failures: object = None,
 ) -> dict[str, object]:
     """跑一次抽取并写库。返回统计，供日志与测试断言。
 
@@ -285,13 +397,29 @@ async def run_extraction(
                 )
                 known = [row.title for row in rows if row.title]
 
+            failures = normalize_failures(tool_failures)
+
             candidates = await extract_candidates(
                 user_message=message,
                 answer=answer,
                 known_titles=known,
+                runtime_failures=failures,
             )
+
+            dropped_runtime = 0
+            if failures and candidates:
+                # 规则闸：模型说「我没记工具报错」不算数，这里按文本重合再筛一遍。
+                # 阈值偏保守，只删明显在复述本次错误的候选。
+                kept = [
+                    item
+                    for item in candidates
+                    if not restates_failure(f"{item.title} {item.content}", failures)
+                ]
+                dropped_runtime = len(candidates) - len(kept)
+                candidates = kept
+
             if not candidates:
-                return {"candidates": 0}
+                return {"candidates": 0, "dropped_runtime": dropped_runtime}
 
             async with async_session_factory() as session:
                 async with session.begin():
@@ -300,6 +428,9 @@ async def run_extraction(
                         user_id=user_id,
                         items=candidates,
                         source_thread_id=thread_id,
+                        # 每条候选共用这一轮的原话作证据：证据回答的是
+                        # 「这条记忆从哪来」，而不是「哪句话对应哪个字段」。
+                        evidence=[_turn_evidence(thread_id, message, answer)],
                     )
                     await memory_service.enforce_cap(session, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - 抽取失败不能影响任何别的东西
@@ -321,6 +452,9 @@ async def run_extraction(
             "new_count": created,
             "updated_count": refreshed,
             "skipped_count": skipped,
+            # 被规则闸拦下的「复述系统错误」候选数。它持续 >0 说明模型
+            # 一直在把工具报错当事实，是提示词该改的信号，不是正常噪声。
+            "dropped_runtime": dropped_runtime,
         },
     )
     return {
@@ -328,6 +462,7 @@ async def run_extraction(
         "created": created,
         "refreshed": refreshed,
         "skipped": skipped,
+        "dropped_runtime": dropped_runtime,
     }
 
 
@@ -342,8 +477,14 @@ def schedule_extraction(
     thread_id: str | None,
     user_message: str,
     answer: str,
+    tool_failures: object = None,
 ) -> None:
-    """在回答落地之后排一次抽取。不等待，也不抛异常。"""
+    """在回答落地之后排一次抽取。不等待，也不抛异常。
+
+    `tool_failures` 是本轮执行图的失败观测（`tool` / `error_code` / `message`）。
+    传它是为了让「系统报错不许变成用户事实」这条规则有结构化依据，
+    而不是指望模型从措辞里自己看出来。
+    """
     if not settings.memory_enabled or not settings.memory_extract_enabled:
         return
     if len((user_message or "").strip()) < MIN_USER_CHARS:
@@ -357,6 +498,7 @@ def schedule_extraction(
                 thread_id=thread_id,
                 user_message=user_message,
                 answer=answer,
+                tool_failures=tool_failures,
             ),
             name="memory-extract",
         )

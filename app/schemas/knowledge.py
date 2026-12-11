@@ -76,3 +76,42 @@ class KnowledgeSyncResponse(APIModel):
     migrated: int = 0
     skipped: list[str] = Field(default_factory=list)
     message: str = ""
+
+
+class KnowledgeCollectionItem(APIModel):
+    """一个知识集合（库）的索引参数。"""
+
+    name: str
+    description: str = ""
+    chunk_size: int
+    parent_chunk_size: int
+    chunk_overlap: int
+    parent_enabled: bool = True
+    # 该库下已就绪的文档数。改完参数如果不为 0，说明这些文档仍是旧切法。
+    document_count: int = 0
+
+
+class KnowledgeCollectionListResponse(APIModel):
+    items: list[KnowledgeCollectionItem] = Field(default_factory=list)
+    # 未归属任何集合的文档数。它们用全局默认参数，页面上必须能看见，
+    # 否则「我有 40 篇文档，这里只统计出 30 篇」会变成一个没人解释的差额。
+    unassigned_documents: int = 0
+
+
+class KnowledgeCollectionUpdateRequest(APIModel):
+    """改集合参数。全部可选：只改传了的字段，其余保持原值。"""
+
+    description: str | None = Field(default=None, max_length=500)
+    chunk_size: int | None = Field(default=None, ge=64, le=4000)
+    parent_chunk_size: int | None = Field(default=None, ge=0, le=20000)
+    chunk_overlap: int | None = Field(default=None, ge=0, le=2000)
+    parent_enabled: bool | None = None
+
+
+class KnowledgeCollectionUpdateResponse(APIModel):
+    collection: KnowledgeCollectionItem
+    created: bool = False
+    # 改参数不会自动重切已入库文档——那是一次全量重建，成本要人确认。
+    # 这里如实报数，让管理员自己决定什么时候跑 reindex。
+    affected_documents: int = 0
+    message: str = ""

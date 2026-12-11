@@ -91,6 +91,15 @@ STUDIO_BUSINESS_READ_TOOLS = (
 
 STUDIO_EXTRA_TOOLS = ("ocr_document", *STUDIO_BUSINESS_READ_TOOLS)
 
+# 委托外部编程智能体（ACP）。**故意与上面那份只读名单分开**：这是写工具、
+# 走审批，名字里也没有 get/list/query 这类读动词，混进去会同时踩语义和
+# `test_studio_extra_business_tools_are_reads_by_name` 那条守门断言。
+#
+# 工具只有在 `ACP_ENABLED=true` 时才注册，所以未启用的部署里这两个名字
+# 不会出现——`_studio_tool_names()` 按注册表过滤，写进清单也不会变成
+# 「有个工具但调不动」。
+STUDIO_ACP_TOOLS = ("acp_submit_task", "acp_task_status")
+
 # 保留名要连「用户先占了 studio 这个名字」一起挡：惰性创建是 upsert 语义，
 # 撞到用户自建的同名 Agent 时会二选一——要么创建失败，要么把用户的
 # 边界当成助手的边界用。两种都不可接受，所以在入口处就不许占用。
@@ -218,7 +227,7 @@ STUDIO_INSTRUCTION = """能力范围：
    不读取、不转存，也不要复述回消息里。用户主动贴进对话时要提醒他当作已泄露
    并轮换；需要鉴权的配置请到控制台对应的配置页用安全输入，或用 credential_ref 引用；
 4. 不属于平台内的请求直接说明做不到，并给出可行路径：
-   - 改平台代码、改数据库、执行命令、获取主机权限：走部署与运维流程，不在这里做；
+   - 改 PAP 代码、改库、拿主机权限：走运维流程；工作区里写代码可以，二者不同；
    - 改成员与角色、调整租户配额：请到「组织与成员」页；
 5. 不要声称已完成尚未执行的操作；工具失败时如实说明原因；
 6. 用户只发了附件、没说要用它做什么时，先问清楚再处理，不要替他猜用途；
@@ -234,6 +243,7 @@ STUDIO_INSTRUCTION = """能力范围：
 # 边界列表的长度上限。不是性能考虑，是为了让界面上的「职责边界」还能被人读完。
 MAX_BOUNDARY_ITEMS = 64
 MAX_INSTRUCTION_CHARS = 4000
+
 MAX_DESCRIPTION_CHARS = 512
 
 # 「没传这个字段」与「显式传 None（= 不额外收窄）」必须能分开：
@@ -645,7 +655,9 @@ async def _studio_tool_names() -> list[str]:
     return sorted(
         tool.name
         for tool in gateway.list_tools(include_disabled=True)
-        if tool.name.startswith(STUDIO_TOOL_PREFIX) or tool.name in STUDIO_EXTRA_TOOLS
+        if tool.name.startswith(STUDIO_TOOL_PREFIX)
+        or tool.name in STUDIO_EXTRA_TOOLS
+        or tool.name in STUDIO_ACP_TOOLS
     )
 
 

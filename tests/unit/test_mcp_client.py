@@ -19,6 +19,7 @@ from app.integrations.mcp_client import (
     McpTimeoutError,
     McpToolClient,
     McpUnavailableError,
+    parse_stdio_target,
 )
 
 _BASE = "http://127.0.0.1:8765/mcp"
@@ -55,6 +56,49 @@ def test_empty_token_is_rejected_before_any_request() -> None:
 def test_non_http_url_is_rejected() -> None:
     with pytest.raises(McpUnavailableError):
         McpToolClient(url="127.0.0.1:8765/mcp", token="t0ken")
+
+
+# ---------------- stdio 传输 ----------------
+
+
+def test_stdio_target_parses_quoted_paths() -> None:
+    """路径里的空格必须用引号包住才不拆错。"""
+    parsed = parse_stdio_target('stdio:npx -y @mcp/server-filesystem "/tmp/with space"')
+    assert parsed == ("npx", ("-y", "@mcp/server-filesystem", "/tmp/with space"))
+
+
+def test_stdio_target_keeps_windows_backslashes() -> None:
+    """Windows 路径的反斜杠不能被当转义符吃掉，否则 CreateProcess 找不到文件。"""
+    parsed = parse_stdio_target(
+        r'stdio:C:\Python\python.exe "C:\Program Files\mcp\server.py"'
+    )
+    assert parsed == (r"C:\Python\python.exe", (r"C:\Program Files\mcp\server.py",))
+
+
+def test_http_target_is_not_stdio() -> None:
+    assert parse_stdio_target(_BASE) is None
+
+
+def test_empty_stdio_command_is_rejected() -> None:
+    with pytest.raises(McpUnavailableError, match="缺少命令"):
+        parse_stdio_target("stdio:   ")
+
+
+def test_stdio_client_ignores_token() -> None:
+    """stdio 没有网络端点，令牌不能悄悄进环境变量。"""
+    client = McpToolClient(url="stdio:npx -y @mcp/server-filesystem /tmp", token="leak-me")
+    assert client.transport == "stdio"
+    assert client._token is None  # noqa: SLF001
+    assert client._command == "npx"  # noqa: SLF001
+
+
+def test_stdio_start_failure_names_the_command() -> None:
+    """本地进程起不来要说清是命令问题，不能混成「服务不可达」让人去查网络。"""
+    client = McpToolClient(url="stdio:definitely-not-a-real-command-xyz", token=None)
+    out = client._classify(FileNotFoundError(2, "No such file or directory"))  # noqa: SLF001
+    assert isinstance(out, McpUnavailableError)
+    assert "definitely-not-a-real-command-xyz" in str(out)
+    assert "命令" in str(out)
 
 
 # ---------------- 服务端 JSON-RPC 错误 ----------------

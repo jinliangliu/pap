@@ -29,7 +29,7 @@ from app.api.dependencies import get_current_identity
 from app.auth.dependencies import Identity
 from app.core.config import settings
 from app.db.session import get_session
-from app.knowledge import documents, store
+from app.knowledge import collections, documents, ingest, store
 from app.knowledge.index import get_knowledge_index
 from app.knowledge.ingest import (
     CHUNKER_VERSION,
@@ -51,6 +51,10 @@ from app.models.document import Document
 from app.schemas.common import APIModel, as_utc
 from app.schemas.knowledge import (
     KnowledgeChunkItem,
+    KnowledgeCollectionItem,
+    KnowledgeCollectionListResponse,
+    KnowledgeCollectionUpdateRequest,
+    KnowledgeCollectionUpdateResponse,
     KnowledgeDocumentDetailResponse,
     KnowledgeDocumentItem,
     KnowledgeDocumentListResponse,
@@ -137,13 +141,14 @@ async def _audit(
     size: int | None = None,
     access_scope: str = "",
     detail: str = "",
+    resource_type: str = "knowledge_document",
 ) -> None:
     await audit_service.write_audit_event(
         session,
         event_type=AuditEventType.ADMIN_ACTION,
         tenant_id=identity.tenant_id,
         actor_id=identity.user_id,
-        resource_type="knowledge_document",
+        resource_type=resource_type,
         resource_id=document_id,
         message=operation,
         metadata={
@@ -191,6 +196,138 @@ async def knowledge_status(
         knowledge_dir=str(Path(settings.knowledge_dir)),
         allowed_scopes=sorted(_visible_scopes(identity)),
         can_write=_can_write(identity),
+    )
+
+
+# ---------------------------------------------------------------- 集合配置
+
+
+@router.get("/collections", response_model=KnowledgeCollectionListResponse)
+async def list_collections(
+    identity: Identity = Depends(get_current_identity),
+    session: AsyncSession = Depends(get_session),
+) -> KnowledgeCollectionListResponse:
+    """列出集合与各自的文档数。
+
+    读不需要 `knowledge:write`：这份数据只说明「库里怎么切片的」，
+    不包含文档内容。真正改参数才需要写权限。
+    """
+    items = await collections.list_collections(session, identity.tenant_id)
+    unassigned = await collections.count_documents_unassigned(
+        session, identity.tenant_id
+    )
+
+    return KnowledgeCollectionListResponse(
+        items=[KnowledgeCollectionItem(**item) for item in items],
+        unassigned_documents=unassigned,
+    )
+
+
+@router.put(
+    "/collections/{name}",
+    response_model=KnowledgeCollectionUpdateResponse,
+)
+async def update_collection(
+    name: str,
+    payload: KnowledgeCollectionUpdateRequest,
+    identity: Identity = Depends(get_current_identity),
+    session: AsyncSession = Depends(get_session),
+) -> KnowledgeCollectionUpdateResponse:
+    """建或改一个集合的索引参数。
+
+    只改参数，不改名：`documents.collection` 存的是名字，改名会让一批文档
+    瞬间变成「未归属」。要换名字就新建一个再重新入库，代价看得见。
+
+    改完**不会**自动重切已入库的文档——那是一次全量重建，成本必须由人确认。
+    响应里如实给 `affected_documents`，让人自己决定什么时候跑 reindex。
+    """
+    _require_write(identity)
+
+    clean = (name or "").strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="集合名不能为空。")
+    if len(clean) > 64:
+        raise HTTPException(status_code=400, detail="集合名最长 64 字符。")
+
+    with tenant_scope(identity.tenant_id):
+        # `get_session` 只 yield 不提交，写操作必须自己开事务。
+        # 漏掉这一步的表现是「接口 200、再查没有」——数据被回收了。
+        async with session.begin():
+            existing = await collections.get_collection(
+                session, identity.tenant_id, clean
+            )
+
+            # 只改传了的字段。把 None 当成「归零」是最常见的一类配置事故：
+            # 前端只想改 overlap，结果父块被清成 0。
+            chunk_size = (
+                existing.chunk_size if existing is not None else ingest.CHUNK_SIZE
+            )
+            parent_chunk_size = (
+                existing.parent_chunk_size
+                if existing is not None
+                else ingest.PARENT_CHUNK_SIZE
+            )
+            chunk_overlap = (
+                existing.chunk_overlap if existing is not None else ingest.CHUNK_OVERLAP
+            )
+            parent_enabled = (
+                existing.parent_enabled if existing is not None else True
+            )
+            description = existing.description if existing is not None else ""
+
+            if payload.chunk_size is not None:
+                chunk_size = payload.chunk_size
+            if payload.parent_chunk_size is not None:
+                parent_chunk_size = payload.parent_chunk_size
+            if payload.chunk_overlap is not None:
+                chunk_overlap = payload.chunk_overlap
+            if payload.parent_enabled is not None:
+                parent_enabled = payload.parent_enabled
+            if payload.description is not None:
+                description = payload.description
+
+            row, created = await collections.upsert_collection(
+                session,
+                tenant_id=identity.tenant_id,
+                name=clean,
+                description=description,
+                chunk_size=chunk_size,
+                parent_chunk_size=parent_chunk_size,
+                chunk_overlap=chunk_overlap,
+                parent_enabled=parent_enabled,
+            )
+
+            affected = await collections.count_documents(
+                session, identity.tenant_id, clean
+            )
+
+            await _audit(
+                session,
+                identity,
+                operation="collection_saved",
+                document_id=clean,
+                detail=(
+                    f"created={created} chunk={row.chunk_size} "
+                    f"parent={row.parent_chunk_size} overlap={row.chunk_overlap} "
+                    f"parent_enabled={row.parent_enabled} affected={affected}"
+                ),
+                resource_type="knowledge_collection",
+            )
+
+    message = "集合已创建。" if created else "集合参数已更新。"
+    if affected:
+        message += (
+            f"该库已有 {affected} 篇文档仍是旧切法，参数对它们不生效；"
+            "需要一次重建才会按新参数重切。"
+        )
+
+    return KnowledgeCollectionUpdateResponse(
+        collection=KnowledgeCollectionItem(
+            **collections.to_dict(row), document_count=affected
+        ),
+        created=created,
+        affected_documents=affected,
+        message=message,
     )
 
 
@@ -462,7 +599,10 @@ async def sync_directory(
         raise HTTPException(status_code=400, detail=f"知识目录不存在：{root}")
 
     report = IngestReport()
-    parsed = await asyncio.to_thread(scan_directory, root, report)
+    # 集合参数必须在扫描前读出来：分块发生在 parse_path 里，
+    # 扫完再谈归属就只能按同一套参数切，集合等于没生效。
+    configs = await collections.load_configs(session, identity.tenant_id)
+    parsed = await asyncio.to_thread(scan_directory, root, report, configs)
 
     with tenant_scope(identity.tenant_id):
         result = await documents.sync_directory(session, identity.tenant_id, parsed)

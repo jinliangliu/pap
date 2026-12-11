@@ -1,7 +1,8 @@
 # Personal Agent Platform
 
-自托管的多智能体平台。用连接器把内网办公系统和外网智能体接到一起，知识库和工作流都自己搭，
-代码随便改。
+自托管的 AI 助手底座：以多智能体协作的方式作为数字员工接入各平台，处理个人日常的周期性事务，
+也接住临时任务。连接器对接 MCP Server，工具完成文档编辑，CodeX 类编程智能体承担代码与 CI/CD，
+工作流、知识库、长短期记忆都在平台内。目标与各项能力的现状见 [`docs/GOALS.md`](docs/GOALS.md)。
 
 FastAPI + LangGraph + PostgreSQL。单机 systemd + Nginx 就能跑，数据留在自己库里。
 智能体不是代码里的函数，而是数据库里的一行：有名字、有职责、有工具边界、有开关，
@@ -89,6 +90,7 @@ uv run uvicorn app.main:app --reload
 | 从文件导入知识库 / 技能 / 工具 | [`docs/STUDIO_IMPORT.md`](docs/STUDIO_IMPORT.md) |
 | 多租户隔离与 RLS | [`docs/MULTI_TENANCY.md`](docs/MULTI_TENANCY.md) |
 | 代码沙箱 | [`docs/SANDBOX.md`](docs/SANDBOX.md) |
+| 数字员工（岗位、班次、交付、考核） | [`docs/DIGITAL_EMPLOYEE.md`](docs/DIGITAL_EMPLOYEE.md) |
 
 ## 部署
 

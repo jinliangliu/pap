@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
@@ -23,7 +24,13 @@ from typing import Any, Literal
 from langchain_core.messages import AIMessage
 from langgraph.types import interrupt
 
-from app.agents.clarify import has_choices, normalize_items
+from app.agents.clarify import (
+    advance,
+    describe_options,
+    has_choices,
+    normalize_items,
+    resolve_answer,
+)
 from app.agents.planner import (
     ModelInvocationError,
     ModelNotConfiguredError,
@@ -136,6 +143,13 @@ def traced(node: Callable[[AgentState], Awaitable[dict[str, Any]]]):
     return wrapper
 
 
+# 同一条追问最多问几轮。到顶就换成「把选项列全」的降级正文。
+#
+# 为什么是 2：正常补参一轮就够（问 → 答 → 干）。第二轮还没对上，说明
+# 用户答的东西不在选项里，或者模型的问题本身没说清——再问第三遍只是
+# 把它换个措辞重放一次，用户看到的是「我说了它不听」。
+_MAX_CLARIFY_ROUNDS = 2
+
 # 每一轮请求开始时必须归零的字段：它们描述「本次请求做了什么」，
 # 而不是「这个会话曾经做过什么」。
 _PER_TURN_FIELDS: dict[str, Any] = {
@@ -156,6 +170,9 @@ _PER_TURN_FIELDS: dict[str, Any] = {
     "planned_reason": None,
     "planned_tool_name": None,
     "planned_arguments": None,
+    # 本轮用户消息对上一轮追问的命中结果。它是本轮的输入侧判断，
+    # 不是上一轮的产出，所以和 clarify_items 的处理相反：每轮重算、逐轮清空。
+    "clarify_answer": None,
 }
 
 
@@ -190,6 +207,25 @@ async def begin_turn(state: AgentState) -> dict[str, Any]:
     if carried:
         reset["planned_tool_name"] = state.get("planned_tool_name")
         reset["planned_arguments"] = state.get("planned_arguments")
+
+    # 追问锚点跨轮保留：这一轮的回答是对上一轮那个问题的回答，而那个问题
+    # 已经不在本轮状态里。`intent` 在 `_PER_TURN_FIELDS` 里会被清成 None，
+    # 所以必须在这之前读上一轮的值。
+    previous_intent = state.get("intent")
+    pending = state.get("pending_clarify")
+    if previous_intent == "clarify" and isinstance(pending, dict):
+        reset["pending_clarify"] = pending
+        reset["clarify_rounds"] = int(state.get("clarify_rounds") or 0)
+        # 用户这一句是不是在回答上一轮的问题，在这里先判一次：
+        # 判在图内，规划器才拿得到「已答」这个事实，而不是从历史里猜。
+        reset["clarify_answer"] = resolve_answer(
+            _last_user_text(state), pending.get("items") or []
+        )
+    else:
+        # 上一轮不是追问，说明话题已经换过：旧锚点留着只会在若干轮之后
+        # 突然命中一句无关的话，把一个全新请求带回旧问题。
+        reset["pending_clarify"] = None
+        reset["clarify_rounds"] = 0
 
     dropped = len(state.get("tool_observations") or [])
     steps = int(state.get("tool_steps") or 0)
@@ -977,6 +1013,11 @@ async def plan_request(state: AgentState) -> dict[str, Any]:
             available_tools=catalog,
             pending_tool_name=state.get("planned_tool_name"),
             pending_slots=state.get("planned_arguments") or {},
+            # 上一轮问了什么、这一轮答了什么。没有这两个字段，模型只能从
+            # 历史里读到一个孤零零的「design_doc」，接不上「这是对哪个问题的回答」。
+            pending_clarify=state.get("pending_clarify"),
+            clarify_answer=state.get("clarify_answer"),
+            clarify_rounds=int(state.get("clarify_rounds") or 0),
             known_user_facts=known_user_facts,
             conversation_summary=conversation_summary,
             recent_turns=recent_turns,
@@ -1015,6 +1056,9 @@ async def plan_request(state: AgentState) -> dict[str, Any]:
                 available_tools=catalog,
                 pending_tool_name=state.get("planned_tool_name"),
                 pending_slots=state.get("planned_arguments") or {},
+                pending_clarify=state.get("pending_clarify"),
+                clarify_answer=state.get("clarify_answer"),
+                clarify_rounds=int(state.get("clarify_rounds") or 0),
                 known_user_facts=known_user_facts,
                 conversation_summary=conversation_summary,
                 recent_turns=recent_turns,
@@ -1052,17 +1096,69 @@ async def plan_request(state: AgentState) -> dict[str, Any]:
             plan.clarify_items,
             allowed_fields=plan.missing_fields,
         )
-        fallback = (
-            "请在下面对应的一项里选一个，或直接补充说明。"
-            if has_choices(items)
-            else "请补充完成该请求所需的信息。"
+        question = plan.clarification or ""
+        if not question:
+            question = (
+                "请在下面对应的一项里选一个，或直接补充说明。"
+                if has_choices(items)
+                else "请补充完成该请求所需的信息。"
+            )
+
+        previous = state.get("pending_clarify") or {}
+        answer = state.get("clarify_answer")
+
+        # 用户明明答了（命中了上一轮的选项），模型却把**同一个问题**再问一遍
+        # ——这就是要修的死循环本体。此时不再给它自由发挥的机会：直接按
+        # 「已到上限」处理，把选项列全让用户照抄。
+        # 判据与轮次推进见 `clarify.advance`。
+        repeated, rounds = advance(
+            answer=answer,
+            items=items,
+            question=question,
+            previous_question=str(previous.get("question") or ""),
+            current_rounds=int(state.get("clarify_rounds") or 0),
         )
-        return _answer(
-            plan.clarification or fallback,
+        if repeated:
+            rounds = _MAX_CLARIFY_ROUNDS
+
+        # 锚点要在每一轮都更新：问题措辞与选项可能被模型重新组织，
+        # 但「正在问什么」必须以最新一次为准，否则下一轮匹配的是旧选项。
+        pending = {
+            "question": question,
+            "field": (items[0].get("field") if items else None),
+            "tool_name": plan.tool_name or previous.get("tool_name"),
+            "items": items,
+            "rounds": rounds,
+        }
+
+        out = _answer(
+            question,
             intent="clarify",
             missing_fields=plan.missing_fields,
             clarify_items=items,
         )
+        out["pending_clarify"] = pending
+        out["clarify_rounds"] = rounds
+
+        # 熔断：同一件事问过两轮、用户仍未对上任何选项时，不再让模型自由发挥。
+        # 它会换一种说法把同一个问题再问一遍，而用户看不到「问了第几次」——
+        # 2026-12-09 实测连续六轮，用户每次都在答（design_doc / both 都命中
+        # 过选项的 value），系统一次都没接住。
+        if rounds >= _MAX_CLARIFY_ROUNDS:
+            out["final_response"] = describe_options(pending)
+            # 正文已经把选项列成编号了，再叠一张可点卡片就是同一件事在一屏里
+            # 出现两次。同一条规范见审批卡：有卡就不铺正文。
+            out.pop("clarify_items", None)
+            logger.info(
+                "追问连续多轮未收敛，改为列出选项。",
+                extra={
+                    "event": "clarify_forced_choice",
+                    "rounds": rounds,
+                    "question": question[:80],
+                },
+            )
+
+        return out
 
     if plan.action is ActionType.KNOWLEDGE:
         return {
@@ -1520,6 +1616,45 @@ async def create_and_wait_approval(state: AgentState) -> dict[str, Any]:
             intent="error",
             error_category="approval_path_mismatch",
         )
+
+    # 无人值守：不生成审批单，把「要做什么」写成结论收尾。
+    #
+    # 为什么不是「延长审批超时」：那等于为一个没人看着的场景放松审批纪律。
+    # 为什么不是「先建单再说」：`approval_expire_seconds` 默认 300 秒，
+    # 凌晨的巡检会留下一张 5 分钟后静默过期的单子——这一轮变成 EXPIRED，
+    # 而没有任何人知道它在等（`DIGITAL_EMPLOYEE.md` §4.1）。
+    #
+    # 这里**不是拒绝执行**：权限、边界、参数都没问题，缺的只是「现在有人
+    # 去点确认」。所以答复要说清三件事：查到什么、要做什么、在哪一步等人。
+    # 人看到之后，在正常对话里重新发起这次写操作——那时 300 秒够用。
+    if state.get("unattended_turn"):
+        headline = f"需要确认后执行：{plan.display_name}"
+        details = plan.summary or ""
+        # 参数要列出来：人在下一个对话里复述这件事时，靠的是这份清单。
+        # 只给一句「要做个写操作」等于把重新发起的工作全推回给他。
+        args_text = json.dumps(plan.arguments, ensure_ascii=False, indent=2)
+        body = (
+            f"{headline}\n\n"
+            + (f"{details}\n\n" if details else "")
+            + "这一轮是岗位班次，没有人在场确认，因此**没有执行任何写入**，"
+            "也没有生成审批单（它会静默过期，你看不到它在等）。\n\n"
+            "待执行的操作与参数：\n"
+            f"```json\n{args_text}\n```\n\n"
+            "要办这件事，请在对话里对我说一声，我会重新发起并等一次确认。"
+        )
+        return {
+            "intent": "write_tool",
+            # 没有审批单，就没有 approval_id。给 None 而不是编一个：
+            # 界面据此不渲染确认卡，只把它当一条普通结论。
+            "approval_id": None,
+            "execution_status": "needs_human",
+            "final_response": body,
+            "response_metadata": {
+                "needs_human": True,
+                "pending_tool": plan.tool_name,
+                "risk_level": plan.risk_level.value,
+            },
+        }
 
     preview = {
         "operation": plan.display_name,

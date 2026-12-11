@@ -65,6 +65,20 @@ class AgentState(TypedDict, total=False):
     # 属于单轮产出，每轮开头由 `begin_turn` 清空。
     clarify_items: list[dict[str, Any]]
 
+    # 上一轮追问的锚点：`{"question", "rounds", "tool_name", "items"}`。
+    #
+    # **不放进 `_PER_TURN_FIELDS`。** 追问只有跨轮才有意义——用户这一轮的回答
+    # 是对上一轮那个问题的回答，而上一轮的问题已经不在本轮状态里了。
+    # 2026-12-09 实测：纯文本任务没有 `planned_tool_name`，`begin_turn` 的
+    # carried 判断因此不成立，`planned_*` 全被清掉；模型每轮都从零理解需求，
+    # field 名一路漂移（purpose → target → prompt_target），同一个问题问了六次。
+    pending_clarify: dict[str, Any] | None
+    # 同一条追问连续问了几轮。没有它就没有熔断，问到第几次都照问。
+    clarify_rounds: int
+    # 本轮用户消息匹配到的上一轮选项：`{"question", "field", "label", "value"}`。
+    # 属于本轮输入，由 `begin_turn` 算出，随 `_PER_TURN_FIELDS` 一起清。
+    clarify_answer: dict[str, Any] | None
+
     retrieved_documents: list[dict[str, Any]]
     citations: list[dict[str, Any]]
 
@@ -110,6 +124,16 @@ class AgentState(TypedDict, total=False):
 
     # 发起方所在的会话线程：写操作的结论要回到这里，而不是回到子线程。
     delegation_origin_thread: str
+
+    # 这一轮有没有人在场。岗位班次（无人值守）为 True。
+    #
+    # 只影响一处：撞上写操作时不开审批单，改以 `needs_human` 收尾。
+    # **不影响权限**——网关校验、边界收窄、审批的执行期复核一样不少，
+    # 少掉的只是「现在有没有人去点那张卡」。
+    #
+    # 不放 `_PER_TURN_FIELDS`：它是这一轮的执行前提，与本轮「产出了什么」
+    # 无关；被归零会让子调用（委派）误以为有人在旁边看着。
+    unattended_turn: bool
 
     # 本链上**已生效**的委派上限 `{"max_depth": int, "max_per_turn": int}`。
     #

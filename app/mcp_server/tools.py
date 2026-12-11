@@ -31,6 +31,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.db.session import async_session_factory
+from app.knowledge import service as knowledge_service
 from app.mcp_server.auth import identity_from_ctx
 from app.models.conversation import AgentRun, Message, MessageRole, RunStatus
 from app.observability.context import span
@@ -75,6 +76,23 @@ _ANNOTATIONS_DELEGATE = ToolAnnotations(
     # 会去查外部数据源（站点目录、台账、规程），结果不由 PAP 独占。
     open_world_hint=True,
 )
+
+_ANNOTATIONS_KNOWLEDGE_SEARCH = ToolAnnotations(
+    title="检索 PAP 知识库",
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+
+_ANNOTATIONS_KNOWLEDGE_READ = ToolAnnotations(
+    title="读取 PAP 知识库文档",
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+
 
 _ANNOTATIONS_TASK_STATUS = ToolAnnotations(
     title="查询委派任务结果",
@@ -654,3 +672,108 @@ def register_tools(server) -> None:
             )
 
         return await task_status(identity=identity, task_id=task_id)
+
+    @server.tool(
+        name="pap_search_knowledge",
+        title="检索 PAP 知识库",
+        annotations=_ANNOTATIONS_KNOWLEDGE_SEARCH,
+        description=(
+            "在 PAP 知识库里按关键词检索，返回命中的片段与可追溯引用。"
+            "只读，不会改动任何数据。"
+            "适合「规程怎么规定」「标准第几条」这类需要出处的问法；"
+            "需要 PAP 自己判断该查什么、要不要办工单时，用 pap_delegate。"
+            "返回的 citations 带 document_id，可再用 pap_read_document 展开原文。"
+        ),
+    )
+    async def pap_search_knowledge(
+        query: Annotated[
+            str,
+            Field(description="要查的问题或关键词。写成一句人话，不要堆关键词。"),
+        ],
+        limit: Annotated[
+            int,
+            Field(description="最多返回几条，1–8，默认 4。", ge=1, le=8),
+        ] = 4,
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> str:
+        """只读检索知识库。"""
+        identity = await identity_from_ctx(ctx)
+        if identity is None:
+            return json.dumps(
+                {"error": "未授权的调用：缺少有效令牌。", "success": False},
+                ensure_ascii=False,
+            )
+
+        documents, citations = await knowledge_service.search_as_tool(
+            query=query,
+            scopes=identity.scopes,
+            limit=limit,
+            tenant_id=identity.tenant_id,
+            roles=identity.roles,
+            user_id=identity.user_id,
+        )
+
+        return json.dumps(
+            {
+                "success": True,
+                "query": query,
+                "count": len(documents),
+                "results": [
+                    {
+                        "document_id": item.get("document_id", ""),
+                        "chunk_id": item.get("chunk_id", ""),
+                        "title": item.get("title", ""),
+                        "section": item.get("section", ""),
+                        "text": item.get("text", ""),
+                        "score": item.get("score", 0),
+                    }
+                    for item in documents
+                ],
+                "citations": [item.to_dict() for item in citations],
+            },
+            ensure_ascii=False,
+        )
+
+    @server.tool(
+        name="pap_read_document",
+        title="读取 PAP 知识库文档",
+        annotations=_ANNOTATIONS_KNOWLEDGE_READ,
+        description=(
+            "按 document_id 读取一篇知识文档的正文。只读。"
+            "先用 pap_search_knowledge 拿到 document_id，再用它展开原文；"
+            "不要在没有 id 的情况下猜。"
+            "返回的 text 可能因长度被截断，truncated=true 表示还有后续内容。"
+        ),
+    )
+    async def pap_read_document(
+        document_id: Annotated[
+            str,
+            Field(description="pap_search_knowledge 返回的 document_id（UUID）。"),
+        ],
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> str:
+        """按 id 读文档正文。"""
+        identity = await identity_from_ctx(ctx)
+        if identity is None:
+            return json.dumps(
+                {"error": "未授权的调用：缺少有效令牌。", "success": False},
+                ensure_ascii=False,
+            )
+
+        payload = await knowledge_service.read_document_for_tool(
+            document_id=document_id,
+            scopes=identity.scopes,
+            tenant_id=identity.tenant_id,
+            roles=identity.roles,
+            user_id=identity.user_id,
+        )
+
+        if payload is None:
+            # 不区分「不存在」与「无权看」：区分了就等于告诉调用方
+            # 「这份文档存在，只是你没权限」，那是一道信息泄露。
+            return json.dumps(
+                {"success": False, "error": "文档不存在，或当前身份无权读取。"},
+                ensure_ascii=False,
+            )
+
+        return json.dumps({"success": True, **payload}, ensure_ascii=False)
